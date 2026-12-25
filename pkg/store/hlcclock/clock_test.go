@@ -15,56 +15,55 @@
 package hlcclock
 
 import (
-	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"github.com/tikv/client-go/v2/oracle"
-	pd "github.com/tikv/pd/client"
-	"github.com/tikv/pd/client/pkg/caller"
 )
 
 type wall struct{ at atomic.Int64 }
 
-func (w *wall) now() time.Time { return time.UnixMilli(w.at.Load()) }
+func (w *wall) now() time.Time { return time.UnixMicro(w.at.Load()) }
 
 func TestReadingsIncreaseWhateverTheWallClockDoes(t *testing.T) {
 	w := &wall{}
-	w.at.Store(1_000)
+	w.at.Store(1_000_000)
 	c := NewWithWall(w.now)
-	first := c.Now()
-	require.Equal(t, oracle.ComposeTS(1_000, 0), first)
-	// A stalled clock advances the logical part.
-	require.Equal(t, first+1, c.Now())
+	require.Equal(t, uint64(1_000_000), c.NowMicros())
+	// A stalled clock still advances.
+	require.Equal(t, uint64(1_000_001), c.NowMicros())
 	// A clock stepping back never moves the reading back.
 	w.at.Store(500)
-	require.Equal(t, first+2, c.Now())
-	// A clock moving ahead resets the logical part.
-	w.at.Store(2_000)
-	require.Equal(t, oracle.ComposeTS(2_000, 0), c.Now())
+	require.Equal(t, uint64(1_000_002), c.NowMicros())
+	// A clock moving ahead is followed.
+	w.at.Store(2_000_000)
+	require.Equal(t, uint64(2_000_000), c.NowMicros())
 }
 
-func TestLogicalOverflowCarriesIntoPhysical(t *testing.T) {
-	w := &wall{}
-	w.at.Store(7)
-	c := NewWithWall(w.now)
-	c.Observe(oracle.ComposeTS(7, 1<<LogicalBits-1))
-	physical, logical := Split(c.Now())
-	require.Equal(t, int64(8), physical)
-	require.Equal(t, int64(0), logical)
+func TestTimestampFormConvertsExactly(t *testing.T) {
+	for _, u := range []uint64{0, 1, 999, 1000, 1001, 1_735_084_800_123_456} {
+		ts := FromMicros(u)
+		require.Equal(t, u, ToMicros(ts))
+		require.Equal(t, u/1000, ts>>LogicalBits, "physical part is milliseconds")
+		require.Less(t, ts&(1<<LogicalBits-1), uint64(1000))
+	}
+	// The TiDB form orders as the microseconds do.
+	require.Less(t, FromMicros(1999), FromMicros(2000))
+	// A foreign logical part saturates within its millisecond.
+	require.Equal(t, uint64(7999), ToMicros(7<<LogicalBits|5000))
 }
 
 func TestObserveOnlyAdvances(t *testing.T) {
 	w := &wall{}
 	w.at.Store(10)
 	c := NewWithWall(w.now)
-	c.Observe(oracle.ComposeTS(50, 3))
-	require.Equal(t, oracle.ComposeTS(50, 4), c.Now())
-	c.Observe(oracle.ComposeTS(20, 0))
-	require.Equal(t, oracle.ComposeTS(50, 5), c.Now())
+	c.ObserveMicros(50_000)
+	require.Equal(t, uint64(50_001), c.NowMicros())
+	c.ObserveMicros(20_000)
+	require.Equal(t, uint64(50_002), c.NowMicros())
+	require.Equal(t, FromMicros(50_003), c.Now())
 }
 
 func TestConcurrentReadingsAreUnique(t *testing.T) {
@@ -79,55 +78,19 @@ func TestConcurrentReadingsAreUnique(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range each {
-				got[i] = append(got[i], c.Now())
+				got[i] = append(got[i], c.NowMicros())
 			}
 		}()
 	}
 	wg.Wait()
 	seen := make(map[uint64]struct{}, workers*each)
 	for _, readings := range got {
-		for j, ts := range readings {
+		for j, u := range readings {
 			if j > 0 {
-				require.Greater(t, ts, readings[j-1])
+				require.Greater(t, u, readings[j-1])
 			}
-			seen[ts] = struct{}{}
+			seen[u] = struct{}{}
 		}
 	}
 	require.Len(t, seen, workers*each)
-}
-
-// stub is a PD client whose timestamp methods must never be reached.
-type stub struct {
-	pd.Client
-	component caller.Component
-}
-
-func (s *stub) WithCallerComponent(component caller.Component) pd.Client {
-	return &stub{component: component}
-}
-
-func TestClientAnswersTimestampsFromTheClock(t *testing.T) {
-	w := &wall{}
-	w.at.Store(100)
-	clock := NewWithWall(w.now)
-	cli := Wrap(&stub{}, clock)
-	ctx := context.Background()
-	p, l, err := cli.GetTS(ctx)
-	require.NoError(t, err)
-	require.Equal(t, [2]int64{100, 0}, [2]int64{p, l})
-	p, l, err = cli.GetTSAsync(ctx).Wait()
-	require.NoError(t, err)
-	require.Equal(t, [2]int64{100, 1}, [2]int64{p, l})
-	p, l, err = cli.GetMinTS(ctx)
-	require.NoError(t, err)
-	require.Equal(t, [2]int64{100, 2}, [2]int64{p, l})
-	p, l, err = cli.GetLocalTSAsync(ctx, "dc").Wait()
-	require.NoError(t, err)
-	require.Equal(t, [2]int64{100, 3}, [2]int64{p, l})
-	// A derived client keeps the clock and the inner component.
-	derived := cli.WithCallerComponent("oracle")
-	require.Equal(t, caller.Component("oracle"), derived.(*client).Client.(*stub).component)
-	p, l, err = derived.GetLocalTS(ctx, "dc")
-	require.NoError(t, err)
-	require.Equal(t, [2]int64{100, 4}, [2]int64{p, l})
 }

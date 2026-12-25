@@ -1,0 +1,37 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "wire",
+    srcs = [
+        "client.go",
+        "wire.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/store/accord/wire",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//encoding/protowire",
+    ],
+)
+
+go_test(
+    name = "wire_test",
+    timeout = "short",
+    srcs = [
+        "main_test.go",
+        "wire_test.go",
+    ],
+    embed = [":wire"],
+    flaky = True,
+    deps = [
+        "//pkg/testkit/testsetup",
+        "@com_github_stretchr_testify//require",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//encoding/protowire",
+        "@org_uber_go_goleak//:goleak",
+    ],
+)

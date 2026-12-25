@@ -61,7 +61,6 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/tikv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
-	"github.com/pingcap/tidb/pkg/store/hlcclock"
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/codec"
@@ -918,8 +917,6 @@ func (local *Backend) getTiKVClient(ctx context.Context) (*tikvclient.KVStore, e
 		_ = spkv.Close()
 		return nil, common.ErrCreateKVClient.Wrap(err).GenWithStackByArgs()
 	}
-	// Ingest commit timestamps follow the same source as TiDB's own.
-	pdCliForTiKV = hlcclock.Apply(pdCliForTiKV)
 	codecPDCli, err := NewCodecPDClient(pdCliForTiKV, local.KeyspaceName)
 	if err != nil {
 		pdCliForTiKV.Close()

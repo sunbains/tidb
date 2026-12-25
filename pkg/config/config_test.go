@@ -2376,23 +2376,6 @@ func TestKeyspaceName(t *testing.T) {
 	require.ErrorContains(t, conf.Valid(), "invalid keyspace name")
 }
 
-func TestTimestampSource(t *testing.T) {
-	conf := NewConfig()
-	require.Equal(t, TimestampSourcePD, conf.TimestampSource)
-	require.NoError(t, conf.Valid())
-	conf.TimestampSource = TimestampSourceLocalHLC
-	require.NoError(t, conf.Valid())
-	conf.TimestampSource = "tso"
-	require.ErrorContains(t, conf.Valid(), `invalid timestamp-source "tso"`)
-	conf.TimestampSource = ""
-	require.ErrorContains(t, conf.Valid(), "invalid timestamp-source")
-
-	var loaded Config
-	_, err := toml.Decode(`timestamp-source = "local-hlc"`, &loaded)
-	require.NoError(t, err)
-	require.Equal(t, TimestampSourceLocalHLC, loaded.TimestampSource)
-}
-
 func TestMetering(t *testing.T) {
 	if kerneltype.IsClassic() {
 		t.Skip("skip metering test in classic kernel")

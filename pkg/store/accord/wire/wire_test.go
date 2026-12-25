@@ -1,0 +1,195 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package wire
+
+import (
+	"context"
+	"encoding/hex"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// The expected bytes come from dist-kv's reference encoder,
+// scripts/exec_wire.py v3_execute, on the same requests.
+func TestEncodeMatchesDistKVReference(t *testing.T) {
+	tenant := uint32(3)
+	position := make([]byte, SnapshotLen)
+	for i := range position {
+		position[i] = byte(i)
+	}
+	for name, c := range map[string]struct {
+		request Request
+		want    string
+	}{
+		"snapshot": {Request{Client: 7, Sequence: 9, At: &Timestamp{HLC: 1_735_084_800_123_456, Node: 0xffffffff},
+			Reads: []Read{{Key: []byte("tk1")}, {Key: []byte("ta"), Range: true, End: []byte("tz")}, {Key: []byte("m"), Range: true}}},
+			"080710093a1108001080c8a895e999a83118ffffffff0f1a050a03746b311a08120274611a02747a1a0312016d"},
+		"closed": {Request{Client: 7, Sequence: 10, Tenant: &tenant, Closed: true, Reads: []Read{{Key: []byte("tk1")}}},
+			"0807100a300340011a050a03746b31"},
+		"commit": {Request{Client: 7, Sequence: 11,
+			Guards: []Guard{{Key: []byte("tk"), Expected: []byte("v")}, {Key: []byte("tk2"), Absent: true},
+				{Key: []byte("tk"), Since: position}},
+			Writes: []Write{{Key: []byte("tk"), Value: []byte("v2")}, {Key: []byte("tk3")},
+				{Key: []byte("ta"), Range: true, End: []byte("tb")}}},
+			"0807100b22070a02746b12017622050a03746b3222331a02746b2203746b002a28000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272a080a02746b120276322a050a03746b332a081a02746122027462"},
+	} {
+		got, err := c.request.Encode()
+		require.NoError(t, err, name)
+		require.Equal(t, c.want, hex.EncodeToString(got), name)
+	}
+}
+
+func TestEncodeRefusesMalformedRequests(t *testing.T) {
+	at := &Timestamp{HLC: 1, Node: 1}
+	for name, r := range map[string]Request{
+		"no client":         {Sequence: 1, Reads: []Read{{Key: []byte("t")}}},
+		"no sequence":       {Client: 1, Reads: []Read{{Key: []byte("t")}}},
+		"at and closed":     {Client: 1, Sequence: 1, At: at, Closed: true},
+		"snapshot writes":   {Client: 1, Sequence: 1, At: at, Writes: []Write{{Key: []byte("t"), Value: []byte{}}}},
+		"0x00 key":          {Client: 1, Sequence: 1, Reads: []Read{{Key: []byte{0, 1}}}},
+		"empty key":         {Client: 1, Sequence: 1, Writes: []Write{{Key: nil}}},
+		"empty range":       {Client: 1, Sequence: 1, Reads: []Read{{Key: []byte("b"), Range: true, End: []byte("a")}}},
+		"short position":    {Client: 1, Sequence: 1, Guards: []Guard{{Key: []byte("t"), Since: []byte{1}}}},
+		"value and absence": {Client: 1, Sequence: 1, Guards: []Guard{{Key: []byte("t"), Expected: []byte{}, Absent: true}}},
+		"neither":           {Client: 1, Sequence: 1, Guards: []Guard{{Key: []byte("t")}}},
+	} {
+		_, err := r.Encode()
+		require.Error(t, err, name)
+	}
+}
+
+func timestamp(t Timestamp) []byte { return t.encode(nil) }
+
+func response(fieldsOf ...[]byte) []byte {
+	var out []byte
+	for _, f := range fieldsOf {
+		out = append(out, f...)
+	}
+	return out
+}
+
+func bytesField(number protowire.Number, value []byte) []byte {
+	return appendBytes(nil, number, value)
+}
+
+func varintField(number protowire.Number, value uint64) []byte {
+	out := protowire.AppendTag(nil, number, protowire.VarintType)
+	return protowire.AppendVarint(out, value)
+}
+
+func TestDecodeResponse(t *testing.T) {
+	commit := Timestamp{HLC: 1<<62 | 12345, Node: 4}
+	position := make([]byte, SnapshotLen)
+	r, err := DecodeResponse(response(
+		bytesField(1, timestamp(commit)),
+		varintField(2, 0),
+		varintField(3, 2),
+		bytesField(4, append(bytesField(1, []byte("ta")), bytesField(2, []byte("1"))...)),
+		bytesField(4, bytesField(1, []byte("tb"))),
+		bytesField(6, position),
+		bytesField(7, []byte{1, 2}), // a checksum: skipped
+	))
+	require.NoError(t, err)
+	require.Equal(t, commit, r.Commit)
+	require.False(t, r.Matched)
+	require.Equal(t, 1, r.Failed)
+	require.Equal(t, []Row{{[]byte("ta"), []byte("1")}, {[]byte("tb"), []byte{}}}, r.Rows)
+	require.Equal(t, position, r.Snapshot)
+	require.Nil(t, r.Code)
+
+	r, err = DecodeResponse(bytesField(5, varintField(1, uint64(IdentityMismatch))))
+	require.NoError(t, err)
+	require.Equal(t, IdentityMismatch, *r.Code)
+	require.Equal(t, -1, r.Failed)
+
+	for name, bad := range map[string][]byte{
+		"short position":   bytesField(6, []byte{1}),
+		"zero guard index": varintField(3, 0),
+		"wide timestamp":   bytesField(1, varintField(1, 16)),
+		"truncated":        {0x0a, 5, 1},
+	} {
+		_, err := DecodeResponse(bad)
+		require.Error(t, err, name)
+	}
+}
+
+type script struct {
+	replies []func(reply any) error
+	bodies  [][]byte
+}
+
+func (s *script) Invoke(_ context.Context, method string, args, reply any, _ ...grpc.CallOption) error {
+	if method != ExecuteMethod {
+		return status.Error(codes.Unimplemented, method)
+	}
+	s.bodies = append(s.bodies, args.(*frame).data)
+	next := s.replies[0]
+	s.replies = s.replies[1:]
+	return next(reply)
+}
+
+func answer(data []byte) func(any) error {
+	return func(reply any) error {
+		reply.(*frame).data = data
+		return nil
+	}
+}
+
+func TestExecuteRetriesIdenticalBytesUntilDecided(t *testing.T) {
+	s := &script{replies: []func(any) error{
+		func(any) error { return status.Error(codes.Unavailable, "router restarting") },
+		answer(bytesField(5, varintField(1, uint64(Busy)))),
+		answer(bytesField(5, varintField(1, uint64(Faulted)))),
+		answer(varintField(2, 1)),
+	}}
+	c := NewClient(s)
+	c.Backoff = 0
+	r, err := c.Execute(context.Background(), &Request{Client: 1, Sequence: 2, Writes: []Write{{Key: []byte("t"), Value: []byte("v")}}})
+	require.NoError(t, err)
+	require.True(t, r.Matched)
+	require.Len(t, s.bodies, 4)
+	for _, body := range s.bodies[1:] {
+		require.Equal(t, s.bodies[0], body)
+	}
+}
+
+func TestExecuteReturnsDecidedFailures(t *testing.T) {
+	for _, code := range []Code{Invalid, Aborted, IdentityMismatch, Storage, NoSpace} {
+		s := &script{replies: []func(any) error{answer(bytesField(5, varintField(1, uint64(code))))}}
+		_, err := NewClient(s).Execute(context.Background(), &Request{Client: 1, Sequence: 2, Reads: []Read{{Key: []byte("t")}}})
+		var failure *Error
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, code, failure.Code)
+		require.Len(t, s.bodies, 1)
+	}
+	s := &script{replies: []func(any) error{func(any) error { return status.Error(codes.PermissionDenied, "no") }}}
+	_, err := NewClient(s).Execute(context.Background(), &Request{Client: 1, Sequence: 2, Reads: []Read{{Key: []byte("t")}}})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+}
+
+func TestExecuteStopsWhenTheContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &script{replies: []func(any) error{func(any) error {
+		cancel()
+		return status.Error(codes.Unavailable, "down")
+	}}}
+	_, err := NewClient(s).Execute(ctx, &Request{Client: 1, Sequence: 2, Reads: []Read{{Key: []byte("t")}}})
+	require.ErrorIs(t, err, context.Canceled)
+}

@@ -1,9 +1,8 @@
 # Accord store: TiDB on dist-kv
 
 - Author: Sunny Bains
-- Status: superseded (2026-12-25). End-to-end SQL on dist-kv goes through
-  sql-rust instead; this TiDB driver is not being built. Kept as the record of
-  how TiDB's model maps onto Accord.
+- Status: in progress (2026-12-25; briefly superseded the same day, then
+  reinstated: sql-rust is not used yet)
 - Branch: `local-hlc-oracle` on sunbains/tidb
 
 ## Summary

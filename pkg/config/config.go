@@ -211,15 +211,6 @@ var (
 	TikvConfigLock sync.Mutex
 )
 
-// Timestamp sources for Config.TimestampSource: where transaction timestamps
-// come from. "pd" is PD's TSO; "local-hlc" is a process-local hybrid logical
-// clock, for stores such as dist-kv that order transactions with Accord and
-// need no TSO.
-const (
-	TimestampSourcePD       = "pd"
-	TimestampSourceLocalHLC = "local-hlc"
-)
-
 // Config contains configuration options.
 type Config struct {
 	Host             string    `toml:"host" json:"host"`
@@ -247,7 +238,6 @@ type Config struct {
 	DeployMode                 deploymode.Mode         `toml:"deploy-mode" json:"deploy-mode"`
 	DXFResourceLimit           int                     `toml:"dxf-resource-limit" json:"dxf-resource-limit"`
 	KeyspaceName               string                  `toml:"keyspace-name" json:"keyspace-name"`
-	TimestampSource            string                  `toml:"timestamp-source" json:"timestamp-source"`
 	TiKVWorkerURL              string                  `toml:"tikv-worker-url" json:"tikv-worker-url"`
 	Log                        Log                     `toml:"log" json:"log"`
 	Instance                   Instance                `toml:"instance" json:"instance"`
@@ -1156,7 +1146,6 @@ var defaultConf = Config{
 	Socket:                       "/tmp/tidb-{Port}.sock",
 	Cors:                         "",
 	Store:                        StoreTypeUniStore,
-	TimestampSource:              TimestampSourcePD,
 	Path:                         "/tmp/tidb",
 	RunDDL:                       true,
 	DisableGC:                    false,
@@ -1747,12 +1736,6 @@ func (c *Config) Valid() error {
 	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {
 		return errors.Annotate(err, "invalid keyspace name")
-	}
-	switch c.TimestampSource {
-	case TimestampSourcePD, TimestampSourceLocalHLC:
-	default:
-		return fmt.Errorf("invalid timestamp-source %q, expected %q or %q",
-			c.TimestampSource, TimestampSourcePD, TimestampSourceLocalHLC)
 	}
 	if err := c.RUV2.StmtWeights.Validate(); err != nil {
 		return fmt.Errorf("ru-v2.stmt-weights.%w", err)

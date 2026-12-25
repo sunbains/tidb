@@ -38,7 +38,6 @@ import (
 	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	txn_driver "github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/store/gcworker"
-	"github.com/pingcap/tidb/pkg/store/hlcclock"
 	"github.com/pingcap/tidb/pkg/util/diagclient"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/traceevent"
@@ -355,19 +354,15 @@ func (d *TiKVDriver) newPDClient(pdAddrs []string, keyspaceName string) (pd.Clie
 	var pdCli pd.Client
 	failpoint.InjectCall("mockOpenWithOptionsPDClient", &pdCli)
 	if pdCli != nil {
-		return hlcclock.Apply(pdCli), nil
+		return pdCli, nil
 	}
-	pdCli, err := pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrs,
+	return pd.NewClientWithAPIContext(context.Background(), apiCtx, "tidb-tikv-driver", pdAddrs,
 		pd.SecurityOption{
 			CAPath:   d.security.ClusterSSLCA,
 			CertPath: d.security.ClusterSSLCert,
 			KeyPath:  d.security.ClusterSSLKey,
 		},
 		pdClientOptions...)
-	if err != nil {
-		return nil, err
-	}
-	return hlcclock.Apply(pdCli), nil
 }
 
 func (d *TiKVDriver) pdClientOptions() []opt.ClientOption {

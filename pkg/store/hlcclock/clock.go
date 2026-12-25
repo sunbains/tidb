@@ -13,30 +13,32 @@
 // limitations under the License.
 
 // Package hlcclock issues TiDB's timestamps from a process-local hybrid
-// logical clock instead of a centralized TSO.
+// logical clock. Accord (dist-kv) orders transactions itself, so no central
+// timestamp service exists: a client labels its snapshots from its own clock
+// and the store answers once its replicas have closed through the label.
 //
-// A store ordered by Accord (dist-kv) orders conflicting transactions itself,
-// so a client needs no central timestamp authority; a central TSO would put a
-// single serialization point back in front of a leaderless protocol. The
-// clock keeps TSO's encoding (physical milliseconds << 18 | logical), so the
-// rest of TiDB and client-go, which decode timestamps that way, is unchanged.
+// The clock counts microseconds, the unit of dist-kv's HLC. A reading u is
+// written in TiDB's timestamp form as (u / 1000) << 18 | u % 1000: the
+// physical part stays milliseconds, so TiDB code that decodes timestamps
+// (GC lifetimes, TIDB_PARSE_TSO) is unchanged, and the logical part stays
+// below 1000, so the two forms convert exactly.
 package hlcclock
 
 import (
 	"math"
 	"sync/atomic"
 	"time"
-
-	"github.com/tikv/client-go/v2/oracle"
 )
 
-// LogicalBits is the width of the logical counter in a TSO-format timestamp.
-const LogicalBits = 18
+const (
+	// LogicalBits is the width of the logical part of a TiDB timestamp.
+	LogicalBits    = 18
+	microsPerMilli = 1000
+)
 
-// Clock is a hybrid logical clock. Every reading is strictly greater than
-// every earlier reading and every observed timestamp, whatever the wall clock
-// does; when the wall clock stalls or steps back the logical part advances
-// (and carries into the physical part, as an HLC does).
+// Clock is a hybrid logical clock in microseconds. Every reading is strictly
+// greater than every earlier reading and every observed timestamp, whatever
+// the wall clock does.
 type Clock struct {
 	last atomic.Uint64
 	wall func() time.Time
@@ -52,18 +54,16 @@ func NewWithWall(wall func() time.Time) *Clock {
 	return &Clock{wall: wall}
 }
 
-// Default is the process's clock. Every store and PD client in one process
-// shares it, so their timestamps form a single increasing sequence.
+// Default is the process's clock: every store in one process shares it.
 var Default = New()
 
-// Now returns a timestamp above every earlier reading and observation.
-func (c *Clock) Now() uint64 {
-	wall := oracle.GoTimeToTS(c.wall())
+// NowMicros returns a reading above every earlier reading and observation.
+func (c *Clock) NowMicros() uint64 {
+	wall := uint64(max(c.wall().UnixMicro(), 0))
 	for {
 		last := c.last.Load()
 		next := max(wall, last+1)
-		if next >= math.MaxInt64 {
-			// TiDB treats readTS >= MaxInt64 as invalid; never issue one.
+		if FromMicros(next) >= math.MaxInt64 {
 			panic("hlcclock: timestamp space exhausted")
 		}
 		if c.last.CompareAndSwap(last, next) {
@@ -72,18 +72,31 @@ func (c *Clock) Now() uint64 {
 	}
 }
 
-// Observe advances the clock to at least ts, so the next reading follows a
-// timestamp learned from elsewhere (a store reply, another process).
-func (c *Clock) Observe(ts uint64) {
+// Now returns NowMicros in TiDB's timestamp form.
+func (c *Clock) Now() uint64 {
+	return FromMicros(c.NowMicros())
+}
+
+// ObserveMicros advances the clock to at least u, so that the next reading
+// follows a timestamp learned from the store (a commit's executeAt).
+func (c *Clock) ObserveMicros(u uint64) {
 	for {
 		last := c.last.Load()
-		if ts <= last || c.last.CompareAndSwap(last, ts) {
+		if u <= last || c.last.CompareAndSwap(last, u) {
 			return
 		}
 	}
 }
 
-// Split returns a timestamp's physical and logical parts, as PD returns them.
-func Split(ts uint64) (physical, logical int64) {
-	return oracle.ExtractPhysical(ts), int64(ts & (1<<LogicalBits - 1))
+// FromMicros writes a microsecond reading in TiDB's timestamp form.
+func FromMicros(u uint64) uint64 {
+	return (u/microsPerMilli)<<LogicalBits | u%microsPerMilli
+}
+
+// ToMicros reads a TiDB timestamp as microseconds. Timestamps this clock
+// issued convert exactly; a foreign one with a logical part of 1000 or more
+// (user input such as tidb_snapshot) saturates within its millisecond.
+func ToMicros(ts uint64) uint64 {
+	logical := min(ts&(1<<LogicalBits-1), microsPerMilli-1)
+	return (ts>>LogicalBits)*microsPerMilli + logical
 }
