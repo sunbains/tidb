@@ -15,7 +15,9 @@
 package accord
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -28,8 +30,20 @@ import (
 
 // sqlStore bootstraps TiDB over the Accord store on an in-memory dist-kv.
 func sqlStore(t *testing.T) (*Store, *fakeStore) {
+	return sqlStoreWith(t, nil)
+}
+
+// sqlStoreWith bootstraps it with md-server as PD when meta is non-nil.
+func sqlStoreWith(t *testing.T, meta *pdServices) (*Store, *fakeStore) {
 	f := newFakeStore()
-	st := NewStore(f, 7, "accord-test", nil)
+	client := uint32(7)
+	if meta != nil {
+		var err error
+		client, err = meta.allocClient(context.Background())
+		require.NoError(t, err)
+	}
+	st := NewStore(f, client, "accord-test", nil)
+	st.meta = meta
 	vardef.SetSchemaLease(500 * time.Millisecond)
 	tidbsession.DisableStats4Test()
 	domain.DisablePlanReplayerBackgroundJob4Test()
@@ -123,4 +137,26 @@ func TestSQLAnalyzeAndAdminCheck(t *testing.T) {
 	tk.MustQuery("select count(*) from a use index (ivs) where v = 1").Check(testkit.Rows("8"))
 	tk.MustExec("drop table a")
 	tk.MustGetErrCode("select * from a", 1146)
+}
+
+// TestLiveSQLWithMdServer bootstraps TiDB with md-server, named by
+// ACCORD_LIVE_PD, as its PD, over the in-memory dist-kv.
+func TestLiveSQLWithMdServer(t *testing.T) {
+	pdAddr := os.Getenv("ACCORD_LIVE_PD")
+	if pdAddr == "" {
+		t.Skip("ACCORD_LIVE_PD names no md-server")
+	}
+	meta, err := dialPD(context.Background(), []string{pdAddr})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, meta.close()) })
+	st, _ := sqlStoreWith(t, meta)
+	require.NotNil(t, st.GetPDClient())
+	tk := testkit.NewTestKit(t, st)
+	tk.MustExec("use test")
+	tk.MustExec("create table m (id int primary key, v int)")
+	tk.MustExec("insert into m values (1, 1), (2, 4)")
+	tk.MustQuery("select sum(v) from m").Check(testkit.Rows("5"))
+	tk.MustExec("create resource group rg1 ru_per_sec = 1000")
+	tk.MustQuery("select name, ru_per_sec from information_schema.resource_groups where name = 'rg1'").Check(testkit.Rows("rg1 1000"))
+	tk.MustExec("drop resource group rg1")
 }

@@ -41,6 +41,8 @@ type Store struct {
 	cache   kv.MemManager
 	closer  func() error
 	codec   tikv.Codec
+	meta    *pdServices // md-server, the cluster's PD; nil without one
+	etcd    []string
 	mu      sync.Mutex
 	options map[any]any
 }
@@ -136,16 +138,46 @@ func (st *Store) GetOption(k any) (any, bool) {
 	return v, ok
 }
 
-func (*Store) GetClusterID() uint64          { return 0 }
-func (*Store) GetKeyspace() string           { return "" }
-func (*Store) EtcdAddrs() ([]string, error)  { return nil, nil }
-func (*Store) GetPDAddrs() ([]string, error) { return nil, nil }
-func (*Store) TLSConfig() *tls.Config        { return nil }
+// GetClusterID is md-server's cluster id, or 0 without md-server.
+func (st *Store) GetClusterID() uint64 {
+	if st.meta == nil {
+		return 0
+	}
+	return st.meta.client.GetClusterID(context.Background())
+}
+
+func (*Store) GetKeyspace() string { return "" }
+
+// EtcdAddrs is the etcd behind md-server, when the path names one.
+func (st *Store) EtcdAddrs() ([]string, error) { return st.etcd, nil }
+
+// GetPDAddrs is md-server's members.
+func (st *Store) GetPDAddrs() ([]string, error) {
+	if st.meta == nil {
+		return nil, nil
+	}
+	return st.meta.client.GetServiceDiscovery().GetServiceURLs(), nil
+}
+
+func (*Store) TLSConfig() *tls.Config { return nil }
 
 // StartGCWorker starts nothing: dist-kv reclaims history by its own
 // retention horizon.
 func (*Store) StartGCWorker() error { return nil }
 
-func (*Store) GetPDClient() pd.Client         { return nil }
-func (*Store) GetPDHTTPClient() pdhttp.Client { return nil }
-func (st *Store) String() string              { return fmt.Sprintf("distkv(%s)", st.uuid) }
+// GetPDClient is md-server's PD client, or nil without md-server. Its TSO
+// methods are never the store's clock: TiDB timestamps come from GetOracle.
+func (st *Store) GetPDClient() pd.Client {
+	if st.meta == nil {
+		return nil
+	}
+	return st.meta.client
+}
+
+func (st *Store) GetPDHTTPClient() pdhttp.Client {
+	if st.meta == nil {
+		return nil
+	}
+	return st.meta.http
+}
+func (st *Store) String() string { return fmt.Sprintf("distkv(%s)", st.uuid) }
