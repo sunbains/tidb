@@ -1456,7 +1456,10 @@ func (do *Domain) AutoIDClient() *autoid.ClientDiscover {
 // GetPDClient returns the PD client.
 func (do *Domain) GetPDClient() pd.Client {
 	if store, ok := do.store.(kv.StorageWithPD); ok {
-		return store.GetPDClient().WithCallerComponent(caller.GetComponent(1))
+		// A store without PD (the Accord store) has no client.
+		if cli := store.GetPDClient(); cli != nil {
+			return cli.WithCallerComponent(caller.GetComponent(1))
+		}
 	}
 	return nil
 }

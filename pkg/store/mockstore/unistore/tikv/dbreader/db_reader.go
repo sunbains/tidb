@@ -92,7 +92,24 @@ func NewIterator(txn *badger.Txn, reverse bool, startKey, endKey []byte) *badger
 }
 
 // DBReader reads data from DB, for read-only requests, the locks must already be checked before DBReader is created.
+// Source is a store the coprocessor reads in place of badger: the committed
+// rows visible at a start timestamp, deletes already applied. The Accord
+// store driver supplies one over dist-kv snapshot reads.
+type Source interface {
+	// Get returns a key's value and its commit timestamp, or a nil value.
+	Get(key []byte, startTS uint64) (value []byte, commitTS uint64, err error)
+	// Scan visits [startKey, endKey) in order (descending when reverse);
+	// an empty endKey is unbounded. A visit returning ErrScanBreak stops it.
+	Scan(startKey, endKey []byte, startTS uint64, reverse bool, visit func(key, value []byte, commitTS uint64) error) error
+}
+
+// NewSourceReader returns a DBReader over a Source rather than badger.
+func NewSourceReader(startKey, endKey []byte, src Source) *DBReader {
+	return &DBReader{StartKey: startKey, EndKey: endKey, source: src}
+}
+
 type DBReader struct {
+	source                Source
 	StartKey              []byte
 	EndKey                []byte
 	txn                   *badger.Txn
@@ -139,6 +156,13 @@ func (r *DBReader) GetMvccInfoByKey(key []byte, _ bool, mvccInfo *kvrpcpb.MvccIn
 
 // Get gets a value with the key and start ts.
 func (r *DBReader) Get(key []byte, startTS uint64) ([]byte, mvcc.DBUserMeta, error) {
+	if r.source != nil {
+		val, commitTS, err := r.source.Get(key, startTS)
+		if err != nil || val == nil {
+			return nil, mvcc.DBUserMeta{}, errors.Trace(err)
+		}
+		return val, mvcc.NewDBUserMeta(0, commitTS), nil
+	}
 	r.txn.SetReadTS(startTS)
 	if r.RcCheckTS {
 		r.txn.SetReadTS(math.MaxUint64)
@@ -253,6 +277,9 @@ func exceedEndKey(current, endKey []byte) bool {
 
 // Scan scans the key range with the given ScanProcessor.
 func (r *DBReader) Scan(startKey, endKey []byte, limit int, startTS uint64, proc ScanProcessor) error {
+	if r.source != nil {
+		return r.sourceScan(startKey, endKey, limit, startTS, false, proc)
+	}
 	r.txn.SetReadTS(startTS)
 	if r.RcCheckTS {
 		r.txn.SetReadTS(math.MaxUint64)
@@ -303,6 +330,37 @@ func (r *DBReader) Scan(startKey, endKey []byte, limit int, startTS uint64, proc
 	return nil
 }
 
+// sourceScan is Scan and ReverseScan over a Source, with the same limit,
+// break and scan-detail behavior as the badger path.
+func (r *DBReader) sourceScan(startKey, endKey []byte, limit int, startTS uint64, reverse bool, proc ScanProcessor) error {
+	skipValue := proc.SkipValue()
+	cnt := 0
+	err := r.source.Scan(startKey, endKey, startTS, reverse, func(key, value []byte, commitTS uint64) error {
+		if detail := r.ScanDetail; detail != nil {
+			detail.TotalVersions++
+			detail.ProcessedVersions++
+			size := uint64(len(key) + len(value))
+			detail.TotalVersionsSize += size
+			detail.ProcessedVersionsSize += size
+		}
+		if skipValue {
+			value = nil
+		}
+		if err := proc.Process(key, value, commitTS); err != nil {
+			return err
+		}
+		cnt++
+		if cnt >= limit {
+			return ErrScanBreak
+		}
+		return nil
+	})
+	if err == ErrScanBreak {
+		return nil
+	}
+	return errors.Trace(err)
+}
+
 // GetKeyByStartTs gets a key with the start ts.
 func (r *DBReader) GetKeyByStartTs(startKey, endKey []byte, startTs uint64) ([]byte, error) {
 	iter := r.GetIter()
@@ -323,6 +381,9 @@ func (r *DBReader) GetKeyByStartTs(startKey, endKey []byte, startTs uint64) ([]b
 
 // ReverseScan implements the MVCCStore interface. The search range is [startKey, endKey).
 func (r *DBReader) ReverseScan(startKey, endKey []byte, limit int, startTS uint64, proc ScanProcessor) error {
+	if r.source != nil {
+		return r.sourceScan(startKey, endKey, limit, startTS, true, proc)
+	}
 	skipValue := proc.SkipValue()
 	iter := r.getReverseIter()
 	r.txn.SetReadTS(startTS)
@@ -405,5 +466,7 @@ func (r *DBReader) Close() {
 	if r.extraIter != nil {
 		r.extraIter.Close()
 	}
-	r.txn.Discard()
+	if r.txn != nil {
+		r.txn.Discard()
+	}
 }

@@ -16,6 +16,7 @@ package accord
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/kv"
@@ -141,4 +142,17 @@ func TestRollbackWritesNothing(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 	require.False(t, tx.Valid())
 	require.Empty(t, f.requests)
+}
+
+func TestTxnAtMaxVersionReadsThePresent(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeStore()
+	s, _ := newSession(f)
+	tx := newTxn(s, math.MaxUint64)
+	_, err := tx.Get(ctx, kv.Key("ta"))
+	require.True(t, kv.ErrNotExist.Equal(err), "%v", err)
+	require.Less(t, f.requests[0].At.HLC, uint64(1)<<40, "the latest is the clock's reading, not a label at the end of time")
+	require.NoError(t, tx.Set(kv.Key("ta"), []byte("1")))
+	require.NoError(t, tx.Commit(ctx))
+	require.Less(t, s.clock.NowMicros(), uint64(1)<<40)
 }

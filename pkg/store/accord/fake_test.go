@@ -21,6 +21,7 @@ import (
 	"errors"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/store/accord/wire"
 )
@@ -69,6 +70,10 @@ func (f *fakeStore) Execute(_ context.Context, r *wire.Request) (*wire.Response,
 	f.requests = append(f.requests, r)
 	if r.At != nil {
 		at := r.At.HLC
+		if at > uint64(time.Now().UnixMicro())+3600_000_000 {
+			// dist-kv would wait for closure through it, forever.
+			return nil, errors.New("fake: snapshot label from the future")
+		}
 		f.high = max(f.high, at)
 		var rows []wire.Row
 		for _, read := range r.Reads {

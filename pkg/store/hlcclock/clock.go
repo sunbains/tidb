@@ -63,7 +63,7 @@ func (c *Clock) NowMicros() uint64 {
 	for {
 		last := c.last.Load()
 		next := max(wall, last+1)
-		if FromMicros(next) >= math.MaxInt64 {
+		if next >= MaxMicros {
 			panic("hlcclock: timestamp space exhausted")
 		}
 		if c.last.CompareAndSwap(last, next) {
@@ -80,6 +80,9 @@ func (c *Clock) Now() uint64 {
 // ObserveMicros advances the clock to at least u, so that the next reading
 // follows a timestamp learned from the store (a commit's executeAt).
 func (c *Clock) ObserveMicros(u uint64) {
+	if u >= MaxMicros {
+		panic("hlcclock: observed a timestamp beyond the clock's range")
+	}
 	for {
 		last := c.last.Load()
 		if u <= last || c.last.CompareAndSwap(last, u) {
@@ -87,6 +90,11 @@ func (c *Clock) ObserveMicros(u uint64) {
 		}
 	}
 }
+
+// MaxMicros bounds readings: FromMicros of anything below it is below
+// math.MaxInt64, the largest timestamp TiDB accepts. Checking the reading
+// rather than its conversion matters, since the conversion wraps.
+const MaxMicros = (math.MaxInt64 >> LogicalBits) * microsPerMilli
 
 // FromMicros writes a microsecond reading in TiDB's timestamp form.
 func FromMicros(u uint64) uint64 {

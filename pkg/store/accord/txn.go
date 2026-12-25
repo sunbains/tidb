@@ -24,7 +24,9 @@ import (
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	txndriver "github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/store/hlcclock"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	tikvstore "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/tikv"
 )
@@ -56,7 +58,7 @@ var _ kv.Transaction = (*txn)(nil)
 func newTxn(s *session, startTS uint64) *txn {
 	return &txn{
 		s:           s,
-		snap:        newSnapshot(s, hlcclock.ToMicros(startTS)),
+		snap:        newSnapshot(s, label(s, startTS)),
 		buf:         newMemBuffer(),
 		startTS:     startTS,
 		options:     map[int]any{},
@@ -169,10 +171,35 @@ func (t *txn) Commit(ctx context.Context) error {
 	}
 	result, err := commit(ctx, t.s, planCommit(rows, locked, absent, token), t.startTS)
 	if err != nil {
+		if result != nil && kv.ErrKeyExists.Equal(err) {
+			return t.keyExists(result.failedKey)
+		}
 		return err
 	}
 	t.commitTS = hlcclock.FromMicros(result.executeAt)
 	return nil
+}
+
+// keyExists names a duplicate as TiDB does: the table's unique index (or
+// primary key) and the duplicated value, from the buffered row.
+func (t *txn) keyExists(key kv.Key) error {
+	unknown := kv.ErrKeyExists.FastGenByArgs(key.String(), "UNKNOWN")
+	tableID, indexID, isRecord, err := tablecodec.DecodeKeyHead(key)
+	if err != nil {
+		return unknown
+	}
+	tblInfo := t.GetTableInfo(tableID)
+	if tblInfo == nil {
+		return unknown
+	}
+	value, err := t.buf.GetLocal(context.Background(), key)
+	if err != nil || len(value) == 0 {
+		return unknown
+	}
+	if isRecord {
+		return txndriver.ExtractKeyExistsErrFromHandle(key, value, tblInfo)
+	}
+	return txndriver.ExtractKeyExistsErrFromIndex(key, value, tblInfo, tablecodec.IndexIDMask&indexID)
 }
 
 // Rollback drops the buffer: nothing was written anywhere.

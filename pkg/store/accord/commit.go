@@ -21,6 +21,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/accord/wire"
+	"github.com/pingcap/tidb/pkg/store/hlcclock"
 )
 
 var errNoPosition = errors.New("dist-kv snapshot read returned no commit position")
@@ -75,9 +76,11 @@ func (p *plan) guard(g wire.Guard, kind guardKind) {
 	p.kinds = append(p.kinds, kind)
 }
 
-// commitResult is a decided commit.
+// commitResult is a decided commit: its executeAt, or the guard that
+// refused it.
 type commitResult struct {
 	executeAt uint64 // microseconds
+	failedKey []byte
 }
 
 // commit sends the plan as one Execute. The reply's commit timestamp is the
@@ -94,7 +97,11 @@ func commit(ctx context.Context, s *session, p *plan, startTS uint64) (*commitRe
 		if reply.Failed < 0 || reply.Failed >= len(p.guards) {
 			return nil, errors.New("dist-kv commit refused without naming a guard")
 		}
-		return nil, guardFailure(p.guards[reply.Failed], p.kinds[reply.Failed], startTS)
+		g := p.guards[reply.Failed]
+		return &commitResult{failedKey: g.Key}, guardFailure(g, p.kinds[reply.Failed], startTS)
+	}
+	if reply.Commit.HLC >= hlcclock.MaxMicros {
+		return nil, errors.New("dist-kv commit timestamp is beyond the HLC range")
 	}
 	s.clock.ObserveMicros(reply.Commit.HLC)
 	return &commitResult{executeAt: reply.Commit.HLC}, nil

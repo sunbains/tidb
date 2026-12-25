@@ -15,6 +15,7 @@
 package hlcclock
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -93,4 +94,14 @@ func TestConcurrentReadingsAreUnique(t *testing.T) {
 		}
 	}
 	require.Len(t, seen, workers*each)
+}
+
+func TestRangeIsCheckedBeforeConversion(t *testing.T) {
+	require.Less(t, FromMicros(MaxMicros-1), uint64(math.MaxInt64))
+	c := New()
+	require.Panics(t, func() { c.ObserveMicros(ToMicros(math.MaxUint64)) },
+		"a reading past the range would wrap in FromMicros")
+	c.ObserveMicros(MaxMicros - 2)
+	require.Equal(t, uint64(MaxMicros-1), c.NowMicros())
+	require.Panics(t, func() { c.NowMicros() })
 }
