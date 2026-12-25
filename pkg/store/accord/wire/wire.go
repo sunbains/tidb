@@ -135,6 +135,17 @@ type Request struct {
 	Reads    []Read
 	Guards   []Guard
 	Writes   []Write
+	// History asks for the versions of the one point read at or below the
+	// snapshot (field 10): the admin history read that replaces TiKV's
+	// MvccGetByKey.
+	History bool
+}
+
+// Version is one committed version a history read returned.
+type Version struct {
+	Commit  Timestamp // the version's executeAt
+	Value   []byte
+	Deleted bool
 }
 
 // Row is one key and value a read returned.
@@ -150,6 +161,9 @@ type Response struct {
 	Rows     []Row
 	Code     *Code
 	Snapshot []byte
+	// Versions are a history read's versions, oldest first, at most the
+	// newest 1024 at or below the snapshot.
+	Versions []Version
 	// More is a paged read stopped by its bound with rows left: resume
 	// after the last row (forward) or before it (reverse).
 	More bool
@@ -243,6 +257,10 @@ func (r *Request) Encode() ([]byte, error) {
 	if r.Closed {
 		out = protowire.AppendTag(out, 8, protowire.VarintType)
 		out = protowire.AppendVarint(out, 1)
+	}
+	out = appendVarint(out, 10, boolVarint(r.History))
+	if r.History && (!snapshot || len(r.Reads) != 1 || r.Reads[0].Range || r.Reads[0].Page != nil) {
+		return nil, errors.New("a history read is one point read of a snapshot request")
 	}
 	for _, read := range r.Reads {
 		if read.Page != nil && (!snapshot || len(r.Reads) != 1 || !read.Range) {
@@ -390,6 +408,26 @@ func DecodeResponse(data []byte) (*Response, error) {
 				return err
 			}
 			r.Code = &code
+		case number == 8 && typ == protowire.BytesType:
+			v := Version{Deleted: true}
+			if err := fields(value, func(number protowire.Number, typ protowire.Type, value []byte, _ uint64) error {
+				switch {
+				case number == 1 && typ == protowire.BytesType:
+					commit, err := decodeTimestamp(value)
+					if err != nil {
+						return err
+					}
+					v.Commit = commit
+				case number == 2 && typ == protowire.BytesType:
+					v.Value, v.Deleted = value, false
+				default:
+					return errors.New("version field")
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			r.Versions = append(r.Versions, v)
 		case number == 14 && typ == protowire.VarintType:
 			r.More = n == 1
 		case number == 6 && typ == protowire.BytesType:

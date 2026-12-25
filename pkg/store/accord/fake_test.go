@@ -78,6 +78,16 @@ func (f *fakeStore) Execute(_ context.Context, r *wire.Request) (*wire.Response,
 		}
 		f.high = max(f.high, at)
 		var rows []wire.Row
+		if r.History {
+			var versions []wire.Version
+			for _, v := range f.versions[string(r.Reads[0].Key)] {
+				if v.at <= at {
+					versions = append(versions, wire.Version{Commit: wire.Timestamp{HLC: v.at, Node: 1},
+						Value: v.value, Deleted: v.value == nil})
+				}
+			}
+			return &wire.Response{Matched: true, Failed: -1, Commit: *r.At, Versions: versions}, nil
+		}
 		for _, read := range r.Reads {
 			if !read.Range {
 				if v := f.latest(string(read.Key), at); v != nil {

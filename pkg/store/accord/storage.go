@@ -17,11 +17,13 @@ package accord
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"sync"
 
 	deadlockpb "github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/store/accord/wire"
 	"github.com/pingcap/tidb/pkg/store/hlcclock"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
@@ -75,6 +77,26 @@ func (st *Store) Begin(opts ...tikv.TxnOption) (kv.Transaction, error) {
 		startTS = *options.StartTS
 	}
 	return newTxn(st.s, startTS), nil
+}
+
+var _ kv.KeyCommitTSReader = (*Store)(nil)
+
+// KeyCommitTS reads the key's history at readTS (one replica-local read, no
+// Accord round) and returns the newest version's executeAt.
+func (st *Store) KeyCommitTS(ctx context.Context, key kv.Key, readTS uint64) (uint64, error) {
+	sn := newSnapshot(st.s, label(st.s, readTS))
+	r := st.s.request()
+	r.At = sn.at()
+	r.Reads = []wire.Read{{Key: key}}
+	r.History = true
+	reply, err := st.s.exec.Execute(ctx, r)
+	if err != nil {
+		return 0, err
+	}
+	if len(reply.Versions) == 0 {
+		return 0, errors.New("dist-kv holds no version of the key at the read timestamp")
+	}
+	return hlcclock.FromMicros(reply.Versions[len(reply.Versions)-1].Commit.HLC), nil
 }
 
 // GetSnapshot reads at a version; kv.MaxVersion is the clock's reading.

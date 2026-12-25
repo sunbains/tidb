@@ -2319,6 +2319,9 @@ func (m *Mutator) SetRUStats(stats *RUStats) error {
 // GetSchemaDiffCommitTS returns the commit timestamp of an existing schema diff.
 // The diff key is written in the same transaction as the schema metadata changes.
 func GetSchemaDiffCommitTS(m Reader, store kv.Storage, version int64, startTS uint64) (uint64, error) {
+	if r, ok := store.(kv.KeyCommitTSReader); ok {
+		return r.KeyCommitTS(context.Background(), m.EncodeSchemaDiffKey(version), startTS)
+	}
 	tikvStore, ok := store.(helper.Storage)
 	if !ok {
 		return 0, errors.New("cannot get store from domain")

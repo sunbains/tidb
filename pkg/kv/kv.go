@@ -935,6 +935,12 @@ type Iterator interface {
 	Close()
 }
 
+// KeyCommitTSReader is a store that reports when the latest version of a
+// key at or below readTS committed, without TiKV's MVCC debug API.
+type KeyCommitTSReader interface {
+	KeyCommitTS(ctx context.Context, key Key, readTS uint64) (uint64, error)
+}
+
 // SplittableStore is the kv store which supports split regions.
 type SplittableStore interface {
 	SplitRegions(ctx context.Context, splitKey [][]byte, scatter bool, tableID *int64) (regionID []uint64, err error)

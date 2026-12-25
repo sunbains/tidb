@@ -53,6 +53,9 @@ func TestEncodeMatchesDistKVReference(t *testing.T) {
 			Reads: []Read{{Key: []byte("ta"), Range: true, End: []byte("tz"),
 				Page: &Page{Limit: 100, Bytes: 5000, Reverse: true, KeyOnly: true}}}},
 			"0807100c3a1108001080c8a895e999a83118ffffffff0f1a11120274611a02747a206428882730013801"},
+		"history": {Request{Client: 7, Sequence: 14, At: &Timestamp{HLC: 1_735_084_800_123_456, Node: 0xffffffff},
+			Reads: []Read{{Key: []byte("mDiff")}}, History: true},
+			"0807100e3a1108001080c8a895e999a83118ffffffff0f50011a070a056d44696666"},
 		"page-limit": {Request{Client: 7, Sequence: 13, At: &Timestamp{HLC: 1_735_084_800_123_456, Node: 0xffffffff},
 			Reads: []Read{{Key: []byte("ta"), Range: true, Page: &Page{Limit: 3}}}},
 			"0807100d3a1108001080c8a895e999a83118ffffffff0f1a06120274612003"},
@@ -222,4 +225,33 @@ func TestPagePlacementAndMore(t *testing.T) {
 	got, err = DecodeResponse([]byte{0x22, 0x04, 0x0a, 0x02, 't', 'a'})
 	require.NoError(t, err)
 	require.False(t, got.More)
+}
+
+func TestHistoryRead(t *testing.T) {
+	at := &Timestamp{HLC: 1, Node: 1}
+	for name, r := range map[string]Request{
+		"no snapshot": {Client: 1, Sequence: 1, History: true, Reads: []Read{{Key: []byte("tk")}}},
+		"range":       {Client: 1, Sequence: 1, At: at, History: true, Reads: []Read{{Key: []byte("tk"), Range: true}}},
+		"two keys":    {Client: 1, Sequence: 1, At: at, History: true, Reads: []Read{{Key: []byte("tk")}, {Key: []byte("tl")}}},
+	} {
+		_, err := r.Encode()
+		require.Error(t, err, name)
+	}
+	stamp := func(hlc uint64) []byte { return (&Timestamp{HLC: hlc, Node: 2}).encode(nil) }
+	version := func(hlc uint64, value []byte) []byte {
+		inner := appendBytes(nil, 1, stamp(hlc))
+		if value != nil {
+			inner = appendBytes(inner, 2, value)
+		}
+		return appendBytes(nil, 8, inner)
+	}
+	data := append(version(10, []byte("v1")), version(20, nil)...)
+	data = append(data, version(30, []byte{})...)
+	got, err := DecodeResponse(data)
+	require.NoError(t, err)
+	require.Equal(t, []Version{
+		{Commit: Timestamp{HLC: 10, Node: 2}, Value: []byte("v1")},
+		{Commit: Timestamp{HLC: 20, Node: 2}, Deleted: true},
+		{Commit: Timestamp{HLC: 30, Node: 2}, Value: []byte{}},
+	}, got.Versions, "oldest first; an absent value is a delete, an empty one a value")
 }

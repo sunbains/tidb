@@ -156,3 +156,26 @@ func TestTxnAtMaxVersionReadsThePresent(t *testing.T) {
 	require.NoError(t, tx.Commit(ctx))
 	require.Less(t, s.clock.NowMicros(), uint64(1)<<40)
 }
+
+func TestKeyCommitTSFromHistory(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeStore()
+	st := NewStore(f, 7, "t", nil)
+	st.s, _ = newSession(f)
+	_, err := st.KeyCommitTS(ctx, kv.Key("mk"), st.s.clock.Now())
+	require.Error(t, err, "no version yet")
+	var commits []uint64
+	for _, v := range []string{"1", "2"} {
+		tx := newTxn(st.s, st.s.clock.Now())
+		require.NoError(t, tx.Set(kv.Key("mk"), []byte(v)))
+		require.NoError(t, tx.Commit(ctx))
+		commits = append(commits, tx.CommitTS())
+	}
+	got, err := st.KeyCommitTS(ctx, kv.Key("mk"), st.s.clock.Now())
+	require.NoError(t, err)
+	require.Equal(t, commits[1], got, "the newest version")
+	got, err = st.KeyCommitTS(ctx, kv.Key("mk"), commits[1]-1)
+	require.NoError(t, err)
+	require.Equal(t, commits[0], got, "the newest at or below the read timestamp")
+	require.True(t, f.requests[len(f.requests)-1].History)
+}
