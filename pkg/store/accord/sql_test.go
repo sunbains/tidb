@@ -15,6 +15,7 @@
 package accord
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -91,4 +92,35 @@ func TestSQLWriteConflict(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Write conflict")
 	tk1.MustQuery("select n from c").Check(testkit.Rows("10"))
+}
+
+func TestSQLAnalyzeAndAdminCheck(t *testing.T) {
+	st, _ := sqlStore(t)
+	tk := testkit.NewTestKit(t, st)
+	tk.MustExec("use test")
+	tk.MustExec("create table a (id int primary key, v int, s varchar(8), key iv (v), unique key us (s))")
+	for i := 1; i <= 50; i++ {
+		tk.MustExec("insert into a values (?, ?, ?)", i, i%7, fmt.Sprintf("s%02d", i))
+	}
+	tk.MustExec("admin check table a")
+	tk.MustExec("admin check index a iv")
+	tk.MustQuery("admin checksum table a").CheckAt([]int{0, 1}, testkit.Rows("test a"))
+	tk.MustExec("analyze table a")
+	tk.MustQuery("select count(*) from mysql.stats_histograms where table_id = (select tidb_table_id from information_schema.tables where table_name = 'a' and table_schema = 'test')").Check(testkit.Rows("5"))
+
+	// Reads a pushed-down plan must agree with: filters, grouping, ordering
+	// in both directions, limits and index lookups.
+	tk.MustQuery("select v, count(*) from a group by v order by v").Check(testkit.Rows(
+		"0 7", "1 8", "2 7", "3 7", "4 7", "5 7", "6 7"))
+	tk.MustQuery("select id from a where v = 3 order by id desc limit 2").Check(testkit.Rows("45", "38"))
+	tk.MustQuery("select id from a use index (iv) where v between 5 and 6 and id < 14 order by id").Check(testkit.Rows("5", "6", "12", "13"))
+	tk.MustQuery("select s from a where id > 47 order by id desc").Check(testkit.Rows("s50", "s49", "s48"))
+	tk.MustQuery("select max(id), min(s) from a where v <> 0").Check(testkit.Rows("50 s01"))
+
+	// Add an index over existing rows, then check it.
+	tk.MustExec("alter table a add index ivs (v, s)")
+	tk.MustExec("admin check index a ivs")
+	tk.MustQuery("select count(*) from a use index (ivs) where v = 1").Check(testkit.Rows("8"))
+	tk.MustExec("drop table a")
+	tk.MustGetErrCode("select * from a", 1146)
 }
