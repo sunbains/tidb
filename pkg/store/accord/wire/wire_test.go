@@ -49,6 +49,13 @@ func TestEncodeMatchesDistKVReference(t *testing.T) {
 			Writes: []Write{{Key: []byte("tk"), Value: []byte("v2")}, {Key: []byte("tk3")},
 				{Key: []byte("ta"), Range: true, End: []byte("tb")}}},
 			"0807100b22070a02746b12017622050a03746b3222331a02746b2203746b002a28000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526272a080a02746b120276322a050a03746b332a081a02746122027462"},
+		"page": {Request{Client: 7, Sequence: 12, At: &Timestamp{HLC: 1_735_084_800_123_456, Node: 0xffffffff},
+			Reads: []Read{{Key: []byte("ta"), Range: true, End: []byte("tz"),
+				Page: &Page{Limit: 100, Bytes: 5000, Reverse: true, KeyOnly: true}}}},
+			"0807100c3a1108001080c8a895e999a83118ffffffff0f1a11120274611a02747a206428882730013801"},
+		"page-limit": {Request{Client: 7, Sequence: 13, At: &Timestamp{HLC: 1_735_084_800_123_456, Node: 0xffffffff},
+			Reads: []Read{{Key: []byte("ta"), Range: true, Page: &Page{Limit: 3}}}},
+			"0807100d3a1108001080c8a895e999a83118ffffffff0f1a06120274612003"},
 	} {
 		got, err := c.request.Encode()
 		require.NoError(t, err, name)
@@ -192,4 +199,27 @@ func TestExecuteStopsWhenTheContextEnds(t *testing.T) {
 	}}}
 	_, err := NewClient(s).Execute(ctx, &Request{Client: 1, Sequence: 2, Reads: []Read{{Key: []byte("t")}}})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPagePlacementAndMore(t *testing.T) {
+	at := &Timestamp{HLC: 1, Node: 1}
+	page := &Page{Limit: 1}
+	for name, r := range map[string]Request{
+		"not a snapshot": {Client: 1, Sequence: 1, Reads: []Read{{Key: []byte("ta"), Range: true, Page: page}}},
+		"point read":     {Client: 1, Sequence: 1, At: at, Reads: []Read{{Key: []byte("ta"), Page: page}}},
+		"several reads": {Client: 1, Sequence: 1, At: at, Reads: []Read{
+			{Key: []byte("ta"), Range: true, Page: page}, {Key: []byte("tb")}}},
+		"above the row cap":  {Client: 1, Sequence: 1, At: at, Reads: []Read{{Key: []byte("ta"), Range: true, Page: &Page{Limit: MaxPageRows + 1}}}},
+		"above the byte cap": {Client: 1, Sequence: 1, At: at, Reads: []Read{{Key: []byte("ta"), Range: true, Page: &Page{Bytes: MaxPageBytes + 1}}}},
+	} {
+		_, err := r.Encode()
+		require.Error(t, err, name)
+	}
+	got, err := DecodeResponse([]byte{0x22, 0x04, 0x0a, 0x02, 't', 'a', 0x70, 0x01})
+	require.NoError(t, err)
+	require.True(t, got.More)
+	require.Equal(t, []Row{{Key: []byte("ta"), Value: []byte{}}}, got.Rows, "a key-only row has no value")
+	got, err = DecodeResponse([]byte{0x22, 0x04, 0x0a, 0x02, 't', 'a'})
+	require.NoError(t, err)
+	require.False(t, got.More)
 }

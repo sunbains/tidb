@@ -16,8 +16,8 @@ package accord
 
 import (
 	"context"
+	"errors"
 	"math"
-	"slices"
 	"sync"
 
 	"github.com/pingcap/tidb/pkg/kv"
@@ -70,6 +70,14 @@ func (sn *snapshot) at() *wire.Timestamp {
 }
 
 func (sn *snapshot) read(ctx context.Context, reads []wire.Read) ([]wire.Row, error) {
+	reply, err := sn.execute(ctx, reads)
+	if err != nil {
+		return nil, err
+	}
+	return reply.Rows, nil
+}
+
+func (sn *snapshot) execute(ctx context.Context, reads []wire.Read) (*wire.Response, error) {
 	r := sn.s.request()
 	r.At = sn.at()
 	r.Reads = reads
@@ -82,7 +90,7 @@ func (sn *snapshot) read(ctx context.Context, reads []wire.Read) ([]wire.Row, er
 		sn.token = reply.Snapshot
 	}
 	sn.mu.Unlock()
-	return reply.Rows, nil
+	return reply, nil
 }
 
 // position returns the snapshot's token, reading the given key at the label
@@ -139,46 +147,141 @@ func (sn *snapshot) BatchGet(ctx context.Context, keys []kv.Key, _ ...kv.BatchGe
 	return out, nil
 }
 
-// scan reads [start, end); an empty end is unbounded.
-func (sn *snapshot) scan(ctx context.Context, start, end []byte) ([]row, error) {
+// pageRows is the row bound of one range-read page; 0 is dist-kv's default
+// (wire.MaxPageRows). Tests lower it to exercise resumption.
+var pageRows uint32
+
+// pager reads [start, end) at the snapshot's label a page at a time, in key
+// order or reverse key order. Every page reads at the same label, so the
+// pages concatenate exactly to one read there (dist-kv#530).
+type pager struct {
+	sn         *snapshot
+	start, end []byte // end nil: unbounded
+	reverse    bool
+	done       bool
+}
+
+func (sn *snapshot) pages(start, end []byte, reverse bool) *pager {
 	if len(start) == 0 || start[0] == 0 {
 		start = firstKey
 	}
-	read := wire.Read{Key: start, Range: true}
-	if len(end) > 0 {
-		if string(end) <= string(start) {
-			return nil, nil
+	if len(end) > 0 && string(end) <= string(start) {
+		return &pager{done: true}
+	}
+	if len(end) == 0 {
+		end = nil
+	}
+	return &pager{sn: sn, start: start, end: end, reverse: reverse}
+}
+
+// next returns the next page's rows, or none once the range is done. A page
+// can be empty only as the last one.
+func (p *pager) next(ctx context.Context) ([]wire.Row, error) {
+	if p.done {
+		return nil, nil
+	}
+	reply, err := p.sn.execute(ctx, []wire.Read{{Key: p.start, Range: true, End: p.end,
+		Page: &wire.Page{Limit: pageRows, Reverse: p.reverse}}})
+	if err != nil {
+		return nil, err
+	}
+	rows := reply.Rows
+	switch {
+	case !reply.More:
+		p.done = true
+	case len(rows) == 0:
+		return nil, errors.New("dist-kv page has more rows but returned none")
+	case p.reverse:
+		p.end = rows[len(rows)-1].Key
+	default:
+		last := rows[len(rows)-1].Key
+		p.start = append(append(make([]byte, 0, len(last)+1), last...), 0)
+	}
+	return rows, nil
+}
+
+// scan visits [start, end) in order (descending when reverse) until visit
+// returns an error, which scan returns.
+func (sn *snapshot) scan(ctx context.Context, start, end []byte, reverse bool, visit func(key, value []byte) error) error {
+	p := sn.pages(start, end, reverse)
+	for {
+		rows, err := p.next(ctx)
+		if err != nil {
+			return err
 		}
-		read.End = end
+		if len(rows) == 0 && p.done {
+			return nil
+		}
+		for _, r := range rows {
+			if err := visit(r.Key, r.Value); err != nil {
+				return err
+			}
+		}
+		if p.done {
+			return nil
+		}
 	}
-	rows, err := sn.read(ctx, []wire.Read{read})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]row, len(rows))
-	for i, r := range rows {
-		out[i] = row{key: r.Key, value: r.Value}
-	}
-	return out, nil
 }
 
-// Iter iterates [k, upperBound).
+// pageIter is a kv.Iterator that fetches a page when it runs out.
+type pageIter struct {
+	ctx  context.Context
+	p    *pager
+	rows []wire.Row
+	at   int
+	err  error
+}
+
+func newPageIter(ctx context.Context, p *pager) (*pageIter, error) {
+	it := &pageIter{ctx: ctx, p: p}
+	if err := it.fill(); err != nil {
+		return nil, err
+	}
+	return it, nil
+}
+
+func (it *pageIter) fill() error {
+	for it.at >= len(it.rows) && !it.p.done {
+		rows, err := it.p.next(it.ctx)
+		if err != nil {
+			return err
+		}
+		it.rows, it.at = rows, 0
+	}
+	return nil
+}
+
+func (it *pageIter) Valid() bool { return it.at < len(it.rows) }
+
+func (it *pageIter) Key() kv.Key {
+	if !it.Valid() {
+		return nil
+	}
+	return it.rows[it.at].Key
+}
+
+func (it *pageIter) Value() []byte {
+	if !it.Valid() {
+		return nil
+	}
+	return it.rows[it.at].Value
+}
+
+func (it *pageIter) Next() error {
+	it.at++
+	return it.fill()
+}
+
+func (*pageIter) Close() {}
+
+// Iter iterates [k, upperBound), a page at a time.
 func (sn *snapshot) Iter(k, upperBound kv.Key) (kv.Iterator, error) {
-	rows, err := sn.scan(context.Background(), k, upperBound)
-	if err != nil {
-		return nil, err
-	}
-	return &rowIter{rows: rows}, nil
+	return newPageIter(context.Background(), sn.pages(k, upperBound, false))
 }
 
-// IterReverse iterates [lowerBound, k) from the top.
+// IterReverse iterates [lowerBound, k) from the top, a page at a time.
 func (sn *snapshot) IterReverse(k, lowerBound kv.Key) (kv.Iterator, error) {
-	rows, err := sn.scan(context.Background(), lowerBound, k)
-	if err != nil {
-		return nil, err
-	}
-	slices.Reverse(rows)
-	return &rowIter{rows: rows}, nil
+	return newPageIter(context.Background(), sn.pages(lowerBound, k, true))
 }
 
 // SetOption accepts TiDB's read options. Priority, replica-read and

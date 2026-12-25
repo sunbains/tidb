@@ -16,6 +16,7 @@ package accord
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -169,3 +170,50 @@ func TestBlindWriteTakesAPosition(t *testing.T) {
 	require.Len(t, pos, wire.SnapshotLen)
 	require.NotNil(t, f.requests[0].At, "the position comes from a snapshot read, never built here")
 }
+
+func TestRangeReadsPageAtOneLabel(t *testing.T) {
+	old := pageRows
+	pageRows = 2
+	t.Cleanup(func() { pageRows = old })
+	ctx := context.Background()
+	f := newFakeStore()
+	s, _ := newSession(f)
+	puts := map[string][]byte{}
+	for _, k := range []string{"ta", "tb", "tc", "td", "te"} {
+		puts[k] = []byte(k)
+	}
+	_, err := writeTxn(t, s, nil, puts)
+	require.NoError(t, err)
+	snap := newSnapshot(s, s.clock.NowMicros())
+
+	// A later commit must not show up in later pages: every page reads at
+	// the snapshot's label.
+	_, err = writeTxn(t, s, nil, map[string][]byte{"tf": []byte("late"), "ta": nil})
+	require.NoError(t, err)
+
+	f.pages = 0
+	it, err := snap.Iter(kv.Key("tb"), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tb=tb", "tc=tc", "td=td", "te=te"}, keys(t, it))
+	require.Equal(t, 2, f.pages, "two full pages; the second ends the range, so no more")
+
+	it, err = snap.IterReverse(kv.Key("te"), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"td=td", "tc=tc", "tb=tb", "ta=ta"}, keys(t, it))
+
+	// A visitor that stops early fetches no further page.
+	f.pages = 0
+	var seen []string
+	err = snap.scan(ctx, nil, nil, false, func(key, _ []byte) error {
+		seen = append(seen, string(key))
+		if len(seen) == 3 {
+			return errStop
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errStop)
+	require.Equal(t, []string{"ta", "tb", "tc"}, seen)
+	require.Equal(t, 2, f.pages)
+}
+
+var errStop = errors.New("stop")

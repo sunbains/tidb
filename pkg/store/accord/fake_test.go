@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ type fakeStore struct {
 	mu       sync.Mutex
 	versions map[string][]version
 	high     uint64 // highest executeAt or label seen
+	pages    int    // range-read pages served
 	requests []*wire.Request
 }
 
@@ -90,11 +92,39 @@ func (f *fakeStore) Execute(_ context.Context, r *wire.Request) (*wire.Response,
 				}
 			}
 			sort.Strings(keys)
-			for _, k := range keys {
-				if v := f.latest(k, at); v != nil {
-					rows = append(rows, wire.Row{Key: []byte(k), Value: v})
-				}
+			page := read.Page
+			if page == nil {
+				page = &wire.Page{} // a snapshot range read always pages
 			}
+			if page.Reverse {
+				slices.Reverse(keys)
+			}
+			limit, budget := int(page.Limit), int(page.Bytes)
+			if limit == 0 {
+				limit = wire.MaxPageRows
+			}
+			if budget == 0 {
+				budget = wire.MaxPageBytes
+			}
+			used, more := 0, false
+			for _, k := range keys {
+				v := f.latest(k, at)
+				if v == nil {
+					continue
+				}
+				if page.KeyOnly {
+					v = []byte{}
+				}
+				cost := 16 + len(k) + len(v)
+				if len(rows) == limit || (len(rows) > 0 && used+cost > budget) {
+					more = true
+					break
+				}
+				used += cost
+				rows = append(rows, wire.Row{Key: []byte(k), Value: v})
+			}
+			f.pages++
+			return &wire.Response{Matched: true, Failed: -1, Rows: rows, Snapshot: token(at), More: more}, nil
 		}
 		return &wire.Response{Matched: true, Failed: -1, Rows: rows, Snapshot: token(at)}, nil
 	}

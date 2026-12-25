@@ -109,6 +109,9 @@ func TestSQLWriteConflict(t *testing.T) {
 }
 
 func TestSQLAnalyzeAndAdminCheck(t *testing.T) {
+	old := pageRows
+	pageRows = 3 // every scan resumes across pages
+	t.Cleanup(func() { pageRows = old })
 	st, _ := sqlStore(t)
 	tk := testkit.NewTestKit(t, st)
 	tk.MustExec("use test")

@@ -128,23 +128,14 @@ func newFormatRow(key, value []byte) ([]byte, error) {
 }
 
 func (src *copSource) Scan(start, end []byte, startTS uint64, reverse bool, visit func(key, value []byte, commitTS uint64) error) error {
-	rows, err := newSnapshot(src.s, label(src.s, startTS)).scan(src.ctx, start, end)
-	if err != nil {
-		return err
-	}
-	if reverse {
-		slices.Reverse(rows)
-	}
-	for _, r := range rows {
-		value, err := newFormatRow(r.key, r.value)
+	sn := newSnapshot(src.s, label(src.s, startTS))
+	return sn.scan(src.ctx, start, end, reverse, func(key, value []byte) error {
+		value, err := newFormatRow(key, value)
 		if err != nil {
 			return err
 		}
-		if err := visit(r.key, value, 0); err != nil {
-			return err
-		}
-	}
-	return nil
+		return visit(key, value, 0)
+	})
 }
 
 type copResponse struct {

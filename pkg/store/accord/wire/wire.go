@@ -83,7 +83,27 @@ type Read struct {
 	Key   []byte
 	Range bool
 	End   []byte
+	// Page bounds a range read (dist-kv#530). It is allowed only on the one
+	// range read of a snapshot request, which pages with the default bounds
+	// even when Page is nil.
+	Page *Page
 }
+
+// Page bounds one page of a snapshot range read. Zero bounds are dist-kv's
+// defaults, which are also its caps: MaxPageRows rows and MaxPageBytes
+// bytes, counting 16 + key + value bytes a row.
+type Page struct {
+	Limit   uint32
+	Bytes   uint32
+	Reverse bool
+	KeyOnly bool
+}
+
+// dist-kv's page caps (src/regions/txn/v3.rs, #530).
+const (
+	MaxPageRows  = 4096
+	MaxPageBytes = 1<<20 - 4096
+)
 
 // Guard is a value guard (the key holds Expected; Absent: it holds nothing)
 // or, when Since is set, "unchanged since": nothing in [Key, End) committed
@@ -130,6 +150,9 @@ type Response struct {
 	Rows     []Row
 	Code     *Code
 	Snapshot []byte
+	// More is a paged read stopped by its bound with rows left: resume
+	// after the last row (forward) or before it (reverse).
+	More bool
 }
 
 // Code is a V3 wire failure code (src/wire.rs Failure).
@@ -221,6 +244,11 @@ func (r *Request) Encode() ([]byte, error) {
 		out = protowire.AppendTag(out, 8, protowire.VarintType)
 		out = protowire.AppendVarint(out, 1)
 	}
+	for _, read := range r.Reads {
+		if read.Page != nil && (!snapshot || len(r.Reads) != 1 || !read.Range) {
+			return nil, errors.New("a page bounds the one range read of a snapshot request")
+		}
+	}
 	var inner []byte
 	for _, read := range r.Reads {
 		if err := r.checkKey(read.Key); err != nil {
@@ -234,6 +262,15 @@ func (r *Request) Encode() ([]byte, error) {
 					return nil, errors.New("empty read range")
 				}
 				inner = appendBytes(inner, 3, read.End)
+			}
+			if pg := read.Page; pg != nil {
+				if pg.Limit > MaxPageRows || pg.Bytes > MaxPageBytes {
+					return nil, errors.New("a page bound is above dist-kv's cap")
+				}
+				inner = appendVarint(inner, 4, uint64(pg.Limit))
+				inner = appendVarint(inner, 5, uint64(pg.Bytes))
+				inner = appendVarint(inner, 6, boolVarint(pg.Reverse))
+				inner = appendVarint(inner, 7, boolVarint(pg.KeyOnly))
 			}
 		} else {
 			inner = appendBytes(inner, 1, read.Key)
@@ -353,6 +390,8 @@ func DecodeResponse(data []byte) (*Response, error) {
 				return err
 			}
 			r.Code = &code
+		case number == 14 && typ == protowire.VarintType:
+			r.More = n == 1
 		case number == 6 && typ == protowire.BytesType:
 			if len(value) != SnapshotLen {
 				return errors.New("snapshot position length")
@@ -365,6 +404,22 @@ func DecodeResponse(data []byte) (*Response, error) {
 		return nil, fmt.Errorf("dist-kv execute response: %w", err)
 	}
 	return r, nil
+}
+
+// appendVarint appends a nonzero varint field; zero is the field's absence.
+func appendVarint(out []byte, number protowire.Number, v uint64) []byte {
+	if v == 0 {
+		return out
+	}
+	out = protowire.AppendTag(out, number, protowire.VarintType)
+	return protowire.AppendVarint(out, v)
+}
+
+func boolVarint(b bool) uint64 {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // fields calls visit for every field of a protobuf message, giving a
