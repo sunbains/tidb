@@ -472,3 +472,33 @@ func (it *rowIter) Next() error {
 	return nil
 }
 func (it *rowIter) Close() {}
+
+// checkpoint copies the buffer's values and flags. Savepoints are taken
+// between statements, when no staging level is open.
+func (m *memBuffer) checkpoint() []entry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]entry, 0, m.tree.Len())
+	m.tree.Ascend(func(e *entry) bool {
+		out = append(out, *e)
+		return true
+	})
+	return out
+}
+
+// restore replaces the buffer's contents with a checkpoint's.
+func (m *memBuffer) restore(saved []entry) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tree.Clear(false)
+	m.stages = nil
+	m.size, m.count = 0, 0
+	for i := range saved {
+		e := saved[i]
+		m.tree.ReplaceOrInsert(&e)
+		m.size += len(e.key) + len(e.value)
+		if e.hasValue {
+			m.count++
+		}
+	}
+}

@@ -7,15 +7,20 @@ go_library(
         "membuffer.go",
         "oracle.go",
         "snapshot.go",
+        "txn.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/store/accord",
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/kv",
+        "//pkg/meta/model",
         "//pkg/store/accord/wire",
         "//pkg/store/hlcclock",
         "@com_github_google_btree//:btree",
+        "@com_github_pingcap_kvproto//pkg/kvrpcpb",
+        "@com_github_tikv_client_go_v2//kv",
         "@com_github_tikv_client_go_v2//oracle",
+        "@com_github_tikv_client_go_v2//tikv",
     ],
 )
 
@@ -28,6 +33,7 @@ go_test(
         "main_test.go",
         "membuffer_test.go",
         "oracle_test.go",
+        "txn_test.go",
     ],
     embed = [":accord"],
     flaky = True,
