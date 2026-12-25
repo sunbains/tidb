@@ -1,0 +1,38 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "hlcclock",
+    srcs = [
+        "client.go",
+        "clock.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/store/hlcclock",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//pkg/config",
+        "//pkg/util/logutil",
+        "@com_github_tikv_client_go_v2//oracle",
+        "@com_github_tikv_pd_client//:client",
+        "@com_github_tikv_pd_client//clients/tso",
+        "@com_github_tikv_pd_client//pkg/caller",
+    ],
+)
+
+go_test(
+    name = "hlcclock_test",
+    timeout = "short",
+    srcs = [
+        "clock_test.go",
+        "main_test.go",
+    ],
+    embed = [":hlcclock"],
+    flaky = True,
+    deps = [
+        "//pkg/testkit/testsetup",
+        "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//oracle",
+        "@com_github_tikv_pd_client//:client",
+        "@com_github_tikv_pd_client//pkg/caller",
+        "@org_uber_go_goleak//:goleak",
+    ],
+)

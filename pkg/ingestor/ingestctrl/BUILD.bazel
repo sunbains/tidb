@@ -62,6 +62,7 @@ go_library(
         "//pkg/resourcemanager/pool/workerpool",
         "//pkg/resourcemanager/util",
         "//pkg/sessionctx/vardef",
+        "//pkg/store/hlcclock",
         "//pkg/table",
         "//pkg/table/tables",
         "//pkg/tablecodec",
