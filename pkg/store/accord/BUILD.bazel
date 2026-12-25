@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "commit.go",
         "membuffer.go",
+        "oracle.go",
         "snapshot.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/store/accord",
@@ -14,6 +15,7 @@ go_library(
         "//pkg/store/accord/wire",
         "//pkg/store/hlcclock",
         "@com_github_google_btree//:btree",
+        "@com_github_tikv_client_go_v2//oracle",
     ],
 )
 
@@ -25,6 +27,7 @@ go_test(
         "fake_test.go",
         "main_test.go",
         "membuffer_test.go",
+        "oracle_test.go",
     ],
     embed = [":accord"],
     flaky = True,
@@ -34,6 +37,7 @@ go_test(
         "//pkg/store/hlcclock",
         "//pkg/testkit/testsetup",
         "@com_github_stretchr_testify//require",
+        "@com_github_tikv_client_go_v2//oracle",
         "@org_uber_go_goleak//:goleak",
     ],
 )
