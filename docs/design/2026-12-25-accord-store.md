@@ -2,7 +2,8 @@
 
 - Author: Sunny Bains
 - Status: in progress (2026-12-25; briefly superseded the same day, then
-  reinstated: sql-rust is not used yet)
+  reinstated: sql-rust is not used yet). Phases 1 and 2 done against an
+  in-memory store; no live run yet.
 - Branch: `local-hlc-oracle` on sunbains/tidb
 
 ## Summary
@@ -25,7 +26,7 @@ legacy protocol support.
 | --- | --- | --- |
 | `start_ts` | PD TSO | the process HLC, in microseconds, as a snapshot **label** |
 | snapshot read | `KvGet`/`KvScan` at `start_ts`, resolving locks | V3 `Execute` with field 7 `at` = (`start_ts` µs, node `u32::MAX`). A replica answers once it has closed through the label. |
-| buffered writes | client-go `MemDB` | the same `MemDB`: a data structure, not a protocol |
+| buffered writes | client-go `MemDB` | the driver's own buffer (`membuffer.go`): client-go exports `MemDB` only as an alias with no constructor outside the Percolator transaction |
 | commit | prewrite primary and secondaries, TSO `commit_ts`, commit | one V3 `Execute` carrying every write and its guards. Accord's `executeAt` is the version; the client never chooses it. |
 | conflict detection (SI) | write-write locks | an `Unchanged{key, since}` guard on every written key, where `since` is the 40-byte `snapshot` token from the transaction's first snapshot read reply (the server's encoding of what that read could see; never built by the client). A failed guard is a write conflict. |
 | `SELECT … FOR UPDATE`, `LockKeys` | pessimistic locks | the locked keys join the guard set: the commit fails if any changed since the snapshot |
@@ -56,8 +57,11 @@ the timestamps unchanged.
 
 ### Identity and retries
 
-Each process takes a fresh V3 client id at start, allocated through md-server,
-so a restart never reuses an id with a lower sequence. Each request's sequence
+Each process needs a V3 client id that no other live process uses: dist-kv
+deduplicates retries on (client, sequence), so a shared id could return one
+process another's reply. md-server is to hand out fresh ids at start; until it
+does, the store path names the id (`client=N`) and the driver refuses to guess
+one. Each request's sequence
 comes from the same HLC reading (time-like, as dist-kv recommends, which keeps transaction
 ids near `executeAt` and on the fast path). An uncertain commit retries with
 identical bytes, so it gets the original outcome or a definite refusal, never
@@ -68,21 +72,27 @@ a second execution.
 1. `pkg/store/accord/wire`: V3 protobuf encoding and decoding, `Execute` over
    gRPC with a raw codec, the timestamp and token conversions, and the error
    codes.
-2. `pkg/store/accord`: `kv.Storage`, `kv.Transaction` and `kv.Snapshot` over
-   the wire client. It reuses client-go's `MemDB` for the buffer. Reads go to
-   the router's `distkv.v3.Kv`, which places them; the driver keeps no region
-   cache.
-3. Coprocessor: `kv.Client.Send` runs DAG, analyze and checksum requests in
-   process over a snapshot range reader (unistore's `cophandler`).
-4. Store registration: the `distkv://router[,router…]?pd=md-server` path
-   selects the driver. md-server supplies the cluster's metadata services: GC
-   states, keyspaces, resource groups and global config.
+2. `pkg/store/accord`: `kv.Storage` (`storage.go`), `kv.Transaction`
+   (`txn.go`), `kv.Snapshot` (`snapshot.go`), the commit plan
+   (`commit.go`), the write buffer (`membuffer.go`) and the oracle
+   (`oracle.go`). Reads go to the router's `distkv.v3.Kv`, which places them;
+   the driver keeps no region cache.
+3. Coprocessor (`cop.go`): `kv.Client.Send` runs DAG, analyze and checksum
+   requests in process with unistore's `cophandler`, over a `DBReader` whose
+   `Source` hook reads dist-kv snapshots. Old-format rows convert to rowcodec
+   on the way in; dist-kv keeps the bytes TiDB wrote.
+4. Store registration (`driver.go`): `--store=distkv --path=router:port?client=N`.
+   One router; metadata services (GC states, keyspaces, resource groups,
+   global config) from md-server are not wired yet.
 
 ## Phases
 
-1. Wire client, HLC in microseconds, unit tests against encoded fixtures.
-2. Snapshot, Transaction and Storage: bootstrap and DDL in a single TiDB.
+1. Wire client, HLC in microseconds, unit tests against encoded fixtures. Done.
+2. Snapshot, Transaction and Storage: bootstrap and DDL in a single TiDB. Done
+   against the in-memory store (`sql_test.go`); the live run waits on dist-kv.
 3. In-process coprocessor: `SELECT`, aggregation, `ANALYZE`, `ADMIN CHECK`.
+   `SELECT` and aggregation pass in-memory; `ANALYZE` and `ADMIN CHECK` are
+   untested.
 4. GC: a safe point from dist-kv's closed timestamp and TiDB's oldest snapshot.
 5. Multi-TiDB, and pushdown of plans to dist-kv query graphs.
 
@@ -119,23 +129,45 @@ not system behavior.
 - Without the guard, `SnapshotIsolation` is violated.
 - Without `WF(Close)`, `CommitDecides` is violated.
 
-**Correspondence (to fill in as phase 2 lands):**
+**Correspondence:**
 
-| Spec | Implementation |
-| --- | --- |
-| `Begin` | `hlcclock.NowMicros` |
-| `Read` | `wire.Request{At}` and the reply's `Snapshot` |
-| `Commit` / `Conflict` | one `wire.Request` with `Unchanged` guards on the write set; `Matched` or `Failed` |
-| `Observe` | `hlcclock.ObserveMicros(reply.Commit.HLC)` |
-| `WF(Decide)` | `wire.Client.Execute`'s identical-bytes retry |
+| Spec | Implementation | Test evidence |
+| --- | --- | --- |
+| `Begin` | `Store.Begin` → `newTxn` at `hlcclock.Now`; every label goes through `label()`, which maps `kv.MaxVersion` to the clock's reading | `TestTxnAtMaxVersionReadsThePresent` |
+| `Read` | `snapshot.read`: `wire.Request{At: (label, u32::MAX)}`; the first reply's `Snapshot` is kept as the token | `TestSnapshotReadsAtTheLabel`, `TestBlindWriteTakesAPosition` |
+| `Commit` | `planCommit` + `commit`: one request with every write and an `Unchanged{since: token}` guard per written and `FOR UPDATE` key | `TestCommitIsOneDecisionAndIsObserved` |
+| `Conflict` | a failed guard: `kv.ErrWriteConflict` (retryable), or `kv.ErrKeyExists` for an absent guard; nothing written | `TestConcurrentWritersConflict`, `TestLockedReadAndUniquenessGuards`, `TestSQLWriteConflict` |
+| `Observe` | `hlcclock.ObserveMicros(reply.Commit.HLC)`, refusing a timestamp beyond `MaxMicros` | `TestCommitIsOneDecisionAndIsObserved`, `TestRangeIsCheckedBeforeConversion` |
+| `WF(Decide)` | `wire.Client.Execute`'s identical-bytes retry | `wire_test.go` |
+| `WF(Read)` | a snapshot read blocks until dist-kv closes through the label; no client timer | live only |
+| `SnapshotIsolation` | the written-key guard | mutant: dropping it fails four tests |
+| `ReadYourWrites` | `Observe` before the next `Begin` | `TestTxnMergesBufferOverSnapshot` |
+
+Beyond the model: the buffer's staging, savepoints and the union iterator are
+TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
 
 ## Open
 
-- Pessimistic locking without locks: guards give optimistic semantics. The
-  driver defaults `tidb_txn_mode` to optimistic until dist-kv's lock-manager
-  design lands.
-- A transaction that writes before it reads anything has no reply token yet.
-  It takes one from a snapshot read of its first written key at the label.
+- Pessimistic locking without locks: `LockKeys` takes no lock; it adds the
+  keys to the commit's guards and returns their start-label values, and
+  `IsPessimistic` is false. A pessimistic-mode statement therefore learns of a
+  conflict at commit, not at the lock. `tidb_txn_mode` is not changed yet.
+- Range reads are one request; a range over 1 MiB fails with Capacity.
+  dist-kv#530 adds paged reads (limit, byte bound, reverse, key-only, a `more`
+  flag); long scans should also hold a `/distkv.v3.Kv/Snapshot` lease.
+- Coprocessor rows report commit timestamp 0 (`_tidb_commit_ts` reads NULL):
+  V3 rows carry no version.
+- No etcd: one TiDB per cluster. DDL ownership, schema sync and the info
+  syncer need md-server's metadata services.
+- Background loops that need PD (the runaway resource-group watcher) panic
+  and are recovered; they need md-server's resource-group service.
+- `SupportDeleteRange` is false and GC is phase 4.
+- Client ids come from the path until md-server allocates them.
+
+## Done
+
+- A transaction that writes before it reads anything takes its token from a
+  snapshot read of its first written key at the label.
 
 ## Decided
 
