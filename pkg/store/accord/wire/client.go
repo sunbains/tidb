@@ -66,9 +66,23 @@ func (c *Client) Execute(ctx context.Context, r *Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	return c.send(ctx, ExecuteMethod, body)
+}
+
+// Hold sends a snapshot lease request the same way: identical bytes until a
+// decided answer.
+func (c *Client) Hold(ctx context.Context, h *Hold) (*Response, error) {
+	body, err := h.Encode()
+	if err != nil {
+		return nil, err
+	}
+	return c.send(ctx, SnapshotMethod, body)
+}
+
+func (c *Client) send(ctx context.Context, method string, body []byte) (*Response, error) {
 	delay := c.Backoff
 	for {
-		reply, err := c.once(ctx, body)
+		reply, err := c.once(ctx, method, body)
 		if err == nil {
 			if reply.Code == nil {
 				return reply, nil
@@ -89,9 +103,9 @@ func (c *Client) Execute(ctx context.Context, r *Request) (*Response, error) {
 	}
 }
 
-func (c *Client) once(ctx context.Context, body []byte) (*Response, error) {
+func (c *Client) once(ctx context.Context, method string, body []byte) (*Response, error) {
 	var reply frame
-	if err := c.conn.Invoke(ctx, ExecuteMethod, &frame{data: body}, &reply, grpc.ForceCodec(raw{})); err != nil {
+	if err := c.conn.Invoke(ctx, method, &frame{data: body}, &reply, grpc.ForceCodec(raw{})); err != nil {
 		return nil, err
 	}
 	return DecodeResponse(reply.data)

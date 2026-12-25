@@ -255,3 +255,37 @@ func TestHistoryRead(t *testing.T) {
 		{Commit: Timestamp{HLC: 30, Node: 2}, Value: []byte{}},
 	}, got.Versions, "oldest first; an absent value is a delete, an empty one a value")
 }
+
+func TestHoldMatchesDistKVReference(t *testing.T) {
+	tenant := uint32(3)
+	position := make([]byte, SnapshotLen)
+	for i := range position {
+		position[i] = byte(i)
+	}
+	lease := [2]uint64{7, 20}
+	for name, c := range map[string]struct {
+		hold Hold
+		want string
+	}{
+		"acquire": {Hold{Client: 7, Sequence: 20, Lease: lease, Action: Acquire, TTL: 30, Snapshot: position},
+			"08071014180720146001681e7228000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"},
+		"renew":   {Hold{Client: 7, Sequence: 21, Lease: lease, Tenant: &tenant, Action: Renew, TTL: 30}, "080710151807201460023003681e"},
+		"release": {Hold{Client: 7, Sequence: 22, Lease: lease, Action: Release}, "08071016180720146003"},
+	} {
+		got, err := c.hold.Encode()
+		require.NoError(t, err, name)
+		require.Equal(t, c.want, hex.EncodeToString(got), name)
+	}
+	for name, h := range map[string]Hold{
+		"acquire names another lease": {Client: 7, Sequence: 20, Lease: [2]uint64{7, 19}, Action: Acquire, TTL: 30, Snapshot: position},
+		"acquire without snapshot":    {Client: 7, Sequence: 20, Lease: lease, Action: Acquire, TTL: 30},
+		"renew names a snapshot":      {Client: 7, Sequence: 21, Lease: lease, Action: Renew, TTL: 30, Snapshot: position},
+		"renew without TTL":           {Client: 7, Sequence: 21, Lease: lease, Action: Renew},
+		"release with TTL":            {Client: 7, Sequence: 22, Lease: lease, Action: Release, TTL: 1},
+		"no action":                   {Client: 7, Sequence: 22, Lease: lease},
+		"zero identity":               {Client: 7, Lease: lease, Action: Release},
+	} {
+		_, err := h.Encode()
+		require.Error(t, err, name)
+	}
+}

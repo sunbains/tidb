@@ -24,12 +24,16 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // ExecuteMethod is the gRPC method of one V3 transaction.
 const ExecuteMethod = "/distkv.v3.Kv/Execute"
+
+// SnapshotMethod holds, renews and releases snapshot leases.
+const SnapshotMethod = "/distkv.v3.Kv/Snapshot"
 
 // SnapshotLen is the length of a commit position (`snapshot` token).
 const SnapshotLen = 40
@@ -139,6 +143,71 @@ type Request struct {
 	// snapshot (field 10): the admin history read that replaces TiKV's
 	// MvccGetByKey.
 	History bool
+}
+
+// HoldAction is a snapshot lease request's action (field 12).
+type HoldAction uint8
+
+// The lease actions.
+const (
+	Acquire HoldAction = 1
+	Renew   HoldAction = 2
+	Release HoldAction = 3
+)
+
+// Hold is a /distkv.v3.Kv/Snapshot request. A lease protects history at or
+// above its snapshot from reclamation until released or expired; it does not
+// prevent conflicts. Acquire's invocation identity becomes the lease's
+// identity (Lease); renew and release name that lease and use their own
+// fresh invocation identity.
+type Hold struct {
+	Client   uint32 // invocation
+	Sequence uint64
+	Lease    [2]uint64 // acquisition client and sequence
+	Tenant   *uint32
+	Action   HoldAction
+	TTL      uint64 // seconds, for acquire and renew
+	Snapshot []byte // the 40-byte token, acquire only
+}
+
+// maxTTL is the largest TTL in seconds whose microseconds fit 64 bits.
+const maxTTL = math.MaxUint64 / 1_000_000
+
+// Encode writes the request, refusing what dist-kv refuses.
+func (h *Hold) Encode() ([]byte, error) {
+	if h.Client == 0 || h.Sequence == 0 || h.Lease[0] == 0 || h.Lease[1] == 0 {
+		return nil, errors.New("snapshot hold identities are nonzero")
+	}
+	switch h.Action {
+	case Acquire:
+		if h.Lease != [2]uint64{uint64(h.Client), h.Sequence} || len(h.Snapshot) != SnapshotLen {
+			return nil, errors.New("an acquisition is its own lease, at a 40-byte snapshot")
+		}
+	case Renew, Release:
+		if h.Snapshot != nil {
+			return nil, errors.New("only an acquisition names the snapshot")
+		}
+	default:
+		return nil, errors.New("snapshot hold action")
+	}
+	if (h.Action == Release) != (h.TTL == 0) || h.TTL > maxTTL {
+		return nil, errors.New("acquire and renew take a positive TTL; release none")
+	}
+	out := make([]byte, 0, 64)
+	out = appendVarint(out, 1, uint64(h.Client))
+	out = appendVarint(out, 2, h.Sequence)
+	out = appendVarint(out, 3, h.Lease[0])
+	out = appendVarint(out, 4, h.Lease[1])
+	out = appendVarint(out, 12, uint64(h.Action))
+	if h.Tenant != nil {
+		out = protowire.AppendTag(out, 6, protowire.VarintType)
+		out = protowire.AppendVarint(out, uint64(*h.Tenant))
+	}
+	out = appendVarint(out, 13, h.TTL)
+	if h.Snapshot != nil {
+		out = appendBytes(out, 14, h.Snapshot)
+	}
+	return out, nil
 }
 
 // Version is one committed version a history read returned.
