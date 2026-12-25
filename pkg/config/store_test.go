@@ -21,7 +21,7 @@ import (
 )
 
 func TestStoreType(t *testing.T) {
-	require.Len(t, StoreTypeList(), 3)
+	require.Len(t, StoreTypeList(), 4)
 	for _, tp := range StoreTypeList() {
 		require.True(t, tp.Valid())
 	}

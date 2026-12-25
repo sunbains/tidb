@@ -26,6 +26,10 @@ const (
 	StoreTypeUniStore StoreType = "unistore"
 	// StoreTypeMockTiKV is MockTiKV type which we implemented using goleveldb, for test only.
 	StoreTypeMockTiKV StoreType = "mocktikv"
+	// StoreTypeDistKV is dist-kv over its V3 Accord API: transactions are
+	// decided by Accord, timestamps come from the process clock, and the
+	// coprocessor runs in TiDB.
+	StoreTypeDistKV StoreType = "distkv"
 )
 
 // String implements fmt.Stringer interface.
@@ -36,7 +40,7 @@ func (t StoreType) String() string {
 // Valid returns true if the storage type is valid.
 func (t StoreType) Valid() bool {
 	switch t {
-	case StoreTypeTiKV, StoreTypeUniStore, StoreTypeMockTiKV:
+	case StoreTypeTiKV, StoreTypeUniStore, StoreTypeMockTiKV, StoreTypeDistKV:
 		return true
 	}
 	return false
@@ -44,5 +48,5 @@ func (t StoreType) Valid() bool {
 
 // StoreTypeList returns all valid storage types.
 func StoreTypeList() []StoreType {
-	return []StoreType{StoreTypeTiKV, StoreTypeUniStore, StoreTypeMockTiKV}
+	return []StoreType{StoreTypeTiKV, StoreTypeUniStore, StoreTypeMockTiKV, StoreTypeDistKV}
 }

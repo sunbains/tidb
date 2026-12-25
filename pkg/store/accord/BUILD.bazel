@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "commit.go",
         "cop.go",
+        "driver.go",
         "membuffer.go",
         "oracle.go",
         "snapshot.go",
@@ -27,6 +28,7 @@ go_library(
         "//pkg/util/codec",
         "//pkg/util/rowcodec",
         "@com_github_google_btree//:btree",
+        "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_kvproto//pkg/coprocessor",
         "@com_github_pingcap_kvproto//pkg/deadlock",
         "@com_github_pingcap_kvproto//pkg/kvrpcpb",
@@ -36,6 +38,8 @@ go_library(
         "@com_github_tikv_client_go_v2//txnkv/transaction",
         "@com_github_tikv_pd_client//:client",
         "@com_github_tikv_pd_client//http",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//credentials/insecure",
     ],
 )
 
@@ -44,6 +48,7 @@ go_test(
     timeout = "short",
     srcs = [
         "commit_test.go",
+        "driver_test.go",
         "fake_test.go",
         "main_test.go",
         "membuffer_test.go",

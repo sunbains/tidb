@@ -36,6 +36,7 @@ go_library(
         "//pkg/standby",
         "//pkg/statistics",
         "//pkg/store",
+        "//pkg/store/accord",
         "//pkg/store/copr",
         "//pkg/store/driver",
         "//pkg/store/mockstore",

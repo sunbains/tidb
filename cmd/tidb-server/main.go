@@ -64,6 +64,7 @@ import (
 	"github.com/pingcap/tidb/pkg/standby"
 	"github.com/pingcap/tidb/pkg/statistics"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/store/accord"
 	"github.com/pingcap/tidb/pkg/store/copr"
 	"github.com/pingcap/tidb/pkg/store/driver"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
@@ -665,7 +666,10 @@ func registerStores() error {
 		return err
 	}
 	err = kvstore.Register(config.StoreTypeUniStore, mockstore.EmbedUnistoreDriver{})
-	return err
+	if err != nil {
+		return err
+	}
+	return kvstore.Register(config.StoreTypeDistKV, accord.Driver{})
 }
 
 func createStoreDDLOwnerMgrAndDomain(keyspaceName string) (kv.Storage, *domain.Domain, extworkload.Manager, error) {
