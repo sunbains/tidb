@@ -253,6 +253,10 @@ const (
 	NoSpace          Code = 7
 	DependencyLimit  Code = 8
 	IdentityMismatch Code = 14
+	// SnapshotTooOld: the read's timestamp is below the retention floor (the
+	// GC safe point). Definitely not answered; re-read at a newer snapshot
+	// (dist-kv#535).
+	SnapshotTooOld Code = 16
 )
 
 // Retryable reports whether the same request bytes may be sent again: the
@@ -288,6 +292,8 @@ func (c Code) String() string {
 		return "dependency limit"
 	case IdentityMismatch:
 		return "identity mismatch"
+	case SnapshotTooOld:
+		return "snapshot too old"
 	}
 	return fmt.Sprintf("code %d", uint64(c))
 }

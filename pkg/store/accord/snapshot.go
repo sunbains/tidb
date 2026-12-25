@@ -19,9 +19,11 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/accord/wire"
+	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/hlcclock"
 )
 
@@ -83,7 +85,7 @@ func (sn *snapshot) execute(ctx context.Context, reads []wire.Read) (*wire.Respo
 	r.Reads = reads
 	reply, err := sn.s.exec.Execute(ctx, r)
 	if err != nil {
-		return nil, err
+		return nil, sn.failure(err)
 	}
 	sn.mu.Lock()
 	if sn.token == nil && reply.Snapshot != nil {
@@ -111,6 +113,17 @@ func (sn *snapshot) position(ctx context.Context, key []byte) ([]byte, error) {
 		return nil, errNoPosition
 	}
 	return sn.token, nil
+}
+
+// failure names a read below the retention floor as TiDB names it: the
+// snapshot outlived the GC life time. Retrying at the same label cannot help.
+func (sn *snapshot) failure(err error) error {
+	var e *wire.Error
+	if errors.As(err, &e) && e.Code == wire.SnapshotTooOld {
+		return derr.ErrTxnAbortedByGC.GenWithStackByArgs(hlcclock.FromMicros(sn.label),
+			time.UnixMicro(int64(sn.label)), "<unknown>", "<unknown>")
+	}
+	return err
 }
 
 // Get reads one key.

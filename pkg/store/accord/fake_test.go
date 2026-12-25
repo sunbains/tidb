@@ -37,6 +37,7 @@ type fakeStore struct {
 	versions map[string][]version
 	high     uint64 // highest executeAt or label seen
 	pages    int    // range-read pages served
+	floor    uint64 // retention floor: reads below it fail SnapshotTooOld
 	requests []*wire.Request
 }
 
@@ -72,6 +73,9 @@ func (f *fakeStore) Execute(_ context.Context, r *wire.Request) (*wire.Response,
 	f.requests = append(f.requests, r)
 	if r.At != nil {
 		at := r.At.HLC
+		if at < f.floor {
+			return nil, &wire.Error{Code: wire.SnapshotTooOld}
+		}
 		if at > uint64(time.Now().UnixMicro())+3600_000_000 {
 			// dist-kv would wait for closure through it, forever.
 			return nil, errors.New("fake: snapshot label from the future")

@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/store/accord/wire"
+	derr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,4 +180,16 @@ func TestKeyCommitTSFromHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, commits[0], got, "the newest at or below the read timestamp")
 	require.True(t, f.requests[len(f.requests)-1].History)
+}
+
+func TestReadBelowTheFloorIsTiDBsGCError(t *testing.T) {
+	f := newFakeStore()
+	s, _ := newSession(f)
+	tx := newTxn(s, s.clock.Now())
+	f.floor = s.clock.NowMicros()
+	_, err := tx.Get(context.Background(), kv.Key("ta"))
+	require.True(t, derr.ErrTxnAbortedByGC.Equal(err), "%v", err)
+	require.Contains(t, err.Error(), "GC life time is shorter than transaction duration")
+	require.False(t, kv.IsTxnRetryableError(err))
+	require.False(t, wire.SnapshotTooOld.Retryable(), "never resent at the same label")
 }
