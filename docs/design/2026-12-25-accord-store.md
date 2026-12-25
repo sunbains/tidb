@@ -86,16 +86,48 @@ a second execution.
 4. GC: a safe point from dist-kv's closed timestamp and TiDB's oldest snapshot.
 5. Multi-TiDB, and pushdown of plans to dist-kv query graphs.
 
-## Invariants to specify (TLA+ before phase 2)
+## Specification
 
-- `SnapshotIsolation`: two committed transactions that write a common key do
-  not overlap (each one's snapshot precedes the other's `executeAt`).
-- `ReadYourWrites`: in one process, every snapshot label exceeds every earlier
-  `executeAt` that process observed.
-- `NoPhantomCommit`: an uncertain commit is retried with identical bytes and
-  answers exactly one outcome.
-- `CommitDecides` (liveness): `Committing ~> (Committed \/ Conflicted \/ Refused)`,
-  under fairness of the router's replies.
+[`accord-store/AccordTxn.tla`](accord-store/AccordTxn.tla) models processes
+with their own HLCs, a store that closes timestamps on its own cadence,
+snapshot reads that wait for closure and return the label's position as the
+token, and a commit as one Accord decision. That decision guards each written
+key "unchanged since" the token and picks `executeAt` above the closed
+timestamp and above every version of its keys.
+
+| Property | Form | Meaning |
+| --- | --- | --- |
+| `SnapshotIsolation` | `[]` | Two committed transactions that write a common key do not overlap: one's `executeAt` is at or below the other's snapshot. |
+| `ReadYourWrites` | `[]` | A process's open snapshot is above its last commit's `executeAt`. |
+| `NoBackdating` | `[][…]_vars` | No commit lands at or below the closed timestamp. |
+| `ClosedMonotone` | `[][…]_vars` | The closed timestamp only advances. |
+| `CommitDecides` | `~>` | `reading ~> idle`: every started transaction is decided. |
+
+**Fairness.** `WF(Close)`: dist-kv's Runtime-owned fence runs every 250 ms.
+`WF(Read(p))`: a replica that has closed through the label answers.
+`WF(Decide(p))`: the client resends identical bytes until a decided answer
+(`wire.Client.Execute`). `Begin` and `Tick` are not assumed.
+
+**Bounds.** Two processes, two keys, `MaxT = 5`, two transactions per
+process. A decision with no free `executeAt` below `MaxT` is a bound refusal,
+not system behavior.
+
+**Results, TLC 1.7.4 on fry (2026-12-25):**
+
+- The base model passes every property over 983,952 distinct states (depth 24).
+- Without `Observe`, `ReadYourWrites` is violated.
+- Without the guard, `SnapshotIsolation` is violated.
+- Without `WF(Close)`, `CommitDecides` is violated.
+
+**Correspondence (to fill in as phase 2 lands):**
+
+| Spec | Implementation |
+| --- | --- |
+| `Begin` | `hlcclock.NowMicros` |
+| `Read` | `wire.Request{At}` and the reply's `Snapshot` |
+| `Commit` / `Conflict` | one `wire.Request` with `Unchanged` guards on the write set; `Matched` or `Failed` |
+| `Observe` | `hlcclock.ObserveMicros(reply.Commit.HLC)` |
+| `WF(Decide)` | `wire.Client.Execute`'s identical-bytes retry |
 
 ## Open
 
