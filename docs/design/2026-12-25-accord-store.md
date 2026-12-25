@@ -152,19 +152,29 @@ TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
   keys to the commit's guards and returns their start-label values, and
   `IsPessimistic` is false. A pessimistic-mode statement therefore learns of a
   conflict at commit, not at the lock. `tidb_txn_mode` is not changed yet.
-- Range reads are one request; a range over 1 MiB fails with Capacity.
-  dist-kv#530 adds paged reads (limit, byte bound, reverse, key-only, a `more`
-  flag); long scans should also hold a `/distkv.v3.Kv/Snapshot` lease.
+- GC (phase 4): dist-kv's retention floor for data keyspaces is the GC safe
+  point, set through md-server's `UpdateGCSafePoint` and never lowered;
+  with none set nothing is collected. `StartGCWorker` must advance it to
+  now − `gc_life_time`, held back by the oldest active start_ts, as TiDB does
+  on TiKV, with no lock resolution. Snapshot leases (wire support exists)
+  are for transactions older than that window, and must be taken before
+  the snapshot falls behind the safe point.
+- A read below the floor fails as code 1 (Invalid), like a malformed
+  request; dist-kv#535 proposes a distinct code. Until then the driver
+  cannot report TiDB's "snapshot too old" precisely.
 - Coprocessor rows report commit timestamp 0 (`_tidb_commit_ts` reads NULL):
   V3 rows carry no version.
-- No etcd: one TiDB per cluster. DDL ownership, schema sync and the info
-  syncer need md-server's metadata services.
-- Background loops that need PD (the runaway resource-group watcher) panic
-  and are recovered; they need md-server's resource-group service.
+- No etcd of its own: md-server is the PD, but it is an etcd client, not an
+  etcd server. Multi-TiDB DDL ownership and schema sync use `etcd=`, the
+  etcd behind md-server, until md-server serves them from md-meta.
 - `SupportDeleteRange` is false and GC is phase 4.
-- Client ids come from the path until md-server allocates them.
-
 ## Done
+
+- md-server is the store's PD (`pd=`): resource groups, keyspaces, GC
+  states, placement and members. Client ids come from its durable
+  `AllocID`, never reissued, as dist-kv requires (live on fry).
+- Range reads page (dist-kv#530) at one label and are fetched lazily.
+- Schema versions' commit timestamps come from V3 history reads.
 
 - A transaction that writes before it reads anything takes its token from a
   snapshot read of its first written key at the label.
