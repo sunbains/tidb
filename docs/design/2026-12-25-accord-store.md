@@ -152,16 +152,17 @@ TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
   keys to the commit's guards and returns their start-label values, and
   `IsPessimistic` is false. A pessimistic-mode statement therefore learns of a
   conflict at commit, not at the lock. `tidb_txn_mode` is not changed yet.
-- GC (phase 4): dist-kv's retention floor for data keyspaces is the GC safe
-  point, set through md-server's `UpdateGCSafePoint` and never lowered;
-  with none set nothing is collected. `StartGCWorker` must advance it to
-  now − `gc_life_time`, held back by the oldest active start_ts, as TiDB does
-  on TiKV, with no lock resolution. Snapshot leases (wire support exists)
-  are for transactions older than that window, and must be taken before
-  the snapshot falls behind the safe point.
-- A read below the floor fails as code 1 (Invalid), like a malformed
-  request; dist-kv#535 proposes a distinct code. Until then the driver
-  cannot report TiDB's "snapshot too old" precisely.
+- GC reclaims nothing yet. TiDB publishes its safe points to md-server
+  (below), but dist-kv's V3 retention floor ignores them today: it derives
+  the floor itself (closed timestamp, holds, command reclaim). dist-kv#538
+  caps the floor per tenant at the chosen GC safe point. md-dkv-bridge will
+  mirror md-server's per-keyspace safe point to dist-kv's manager with
+  `UpdateGCSafePointV2`, the null keyspace going to the default tenant. Until
+  then, a stale or AS OF read can be refused as too old (code 16, reported
+  as `ErrTxnAbortedByGC`) when dist-kv's own floor passes it.
+- Dropped tables: the store has no delete-range support, so DDL's emulator
+  deletes a dropped table's keys at once. `RECOVER TABLE` and `FLASHBACK
+  TABLE` cannot bring the rows back.
 - Coprocessor rows report commit timestamp 0 (`_tidb_commit_ts` reads NULL):
   V3 rows carry no version.
 - No etcd of its own: md-server is the PD, but it is an etcd client, not an
@@ -175,6 +176,16 @@ TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
   `AllocID`, never reissued, as dist-kv requires (live on fry).
 - Range reads page (dist-kv#530) at one label and are fetched lazily.
 - Schema versions' commit timestamps come from V3 history reads.
+- GC worker: with md-server as PD, `StartGCWorker` runs TiDB's GC worker.
+  The store is a `kv.LockFreeStorage`: every commit is one Accord decision
+  and leaves no locks, so the worker skips lock resolution, delete ranges and
+  per-store concurrency. It only advances the txn and GC safe points through
+  PD master's GC-states API. Safe points are TSO-shaped
+  (`oracle.GoTimeToTS`, equal to `hlcclock.FromMicros` of the label), and
+  dist-kv converts them with `ToMicros`. Long transactions behave as on TiDB
+  master: past the txn safe point, a read fails with `ErrTxnAbortedByGC`.
+- Snapshot-too-old: V3 code 16 (dist-kv#535) is reported as
+  `ErrTxnAbortedByGC` and never resent at the same label.
 
 - A transaction that writes before it reads anything takes its token from a
   snapshot read of its first written key at the label.

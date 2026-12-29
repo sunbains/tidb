@@ -24,6 +24,7 @@ import (
 	deadlockpb "github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/accord/wire"
+	"github.com/pingcap/tidb/pkg/store/gcworker"
 	"github.com/pingcap/tidb/pkg/store/hlcclock"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
@@ -43,7 +44,8 @@ type Store struct {
 	cache   kv.MemManager
 	closer  func() error
 	codec   tikv.Codec
-	meta    *pdServices // md-server, the cluster's PD; nil without one
+	meta    *pdServices        // md-server, the cluster's PD; nil without one
+	gc      *gcworker.GCWorker // advances the safe points; nil without md-server
 	etcd    []string
 	mu      sync.Mutex
 	options map[any]any
@@ -111,6 +113,9 @@ func (st *Store) GetClient() kv.Client { return st.client }
 func (*Store) GetMPPClient() kv.MPPClient { return nil }
 
 func (st *Store) Close() error {
+	if st.gc != nil {
+		st.gc.Close()
+	}
 	if st.closer != nil {
 		return st.closer()
 	}
@@ -185,7 +190,27 @@ func (*Store) TLSConfig() *tls.Config { return nil }
 
 // StartGCWorker starts nothing: dist-kv reclaims history by its own
 // retention horizon.
-func (*Store) StartGCWorker() error { return nil }
+var _ kv.LockFreeStorage = (*Store)(nil)
+
+// LockFree marks the store for TiDB's GC worker: an Accord commit is one
+// decision and leaves no locks, and dist-kv reclaims history at the GC safe
+// point the worker publishes to md-server.
+func (*Store) LockFree() {}
+
+// StartGCWorker runs TiDB's GC worker, which advances the txn and GC safe
+// points through md-server. Without md-server nothing can be published.
+func (st *Store) StartGCWorker() error {
+	if st.meta == nil {
+		return nil
+	}
+	w, err := gcworker.NewGCWorker(st, st.meta.client)
+	if err != nil {
+		return err
+	}
+	w.Start()
+	st.gc = w
+	return nil
+}
 
 // GetPDClient is md-server's PD client, or nil without md-server. Its TSO
 // methods are never the store's clock: TiDB timestamps come from GetOracle.

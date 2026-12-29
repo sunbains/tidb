@@ -20,8 +20,11 @@ import (
 	"math"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/oracle"
+	"github.com/tikv/pd/client/constants"
 )
 
 func TestStorePath(t *testing.T) {
@@ -109,4 +112,43 @@ func TestLiveClientIDsFromMdServer(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, members)
 	t.Logf("client ids %d, %d; cluster %d; members %v", a.s.client, b.s.client, a.GetClusterID(), addrs)
+}
+
+// TestLiveGCSafePointsThroughMdServer makes the GC worker's PD calls against
+// the md-server named by ACCORD_LIVE_PD: advance the txn safe point, then the
+// GC safe point, as runGCJob does, and read them back. The safe points never
+// move backward.
+func TestLiveGCSafePointsThroughMdServer(t *testing.T) {
+	pdAddr := os.Getenv("ACCORD_LIVE_PD")
+	if pdAddr == "" {
+		t.Skip("ACCORD_LIVE_PD names no md-server")
+	}
+	st, err := Driver{}.Open("distkv://127.0.0.1:1?pd=" + pdAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, st.Close()) })
+	pdClient := st.(*Store).GetPDClient()
+	ctx := context.Background()
+	ctl := pdClient.GetGCInternalController(constants.NullKeyspaceID)
+	states := pdClient.GetGCStatesClient(constants.NullKeyspaceID)
+
+	target := oracle.GoTimeToTS(time.Now().Add(-10 * time.Minute))
+	txn, err := ctl.AdvanceTxnSafePoint(ctx, target)
+	require.NoError(t, err)
+	require.Equal(t, target, txn.NewTxnSafePoint)
+	gc, err := ctl.AdvanceGCSafePoint(ctx, target)
+	require.NoError(t, err)
+	require.Equal(t, target, gc.NewGCSafePoint)
+
+	state, err := states.GetGCState(ctx)
+	require.NoError(t, err)
+	require.Equal(t, target, state.TxnSafePoint)
+	require.Equal(t, target, state.GCSafePoint)
+
+	_, err = ctl.AdvanceGCSafePoint(ctx, target-1)
+	require.Error(t, err, "the GC safe point never decreases")
+	_, err = ctl.AdvanceGCSafePoint(ctx, target+1)
+	require.Error(t, err, "the GC safe point never passes the txn safe point")
+	state, err = states.GetGCState(ctx)
+	require.NoError(t, err)
+	require.Equal(t, target, state.GCSafePoint)
 }

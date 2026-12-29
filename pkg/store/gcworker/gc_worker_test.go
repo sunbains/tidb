@@ -2845,3 +2845,42 @@ func TestGCPlacementRulesForMaterializedViewOutOfPlaceCutover(t *testing.T) {
 		})
 	}
 }
+
+// lockFreeStore is the mock store seen only as a kv.LockFreeStorage, as the
+// Accord store is: its tikv.Storage methods are hidden.
+type lockFreeStore struct{ kv.Storage }
+
+func (lockFreeStore) LockFree() {}
+
+func TestLockFreeStoreOnlyAdvancesSafePoints(t *testing.T) {
+	require.NoError(t, failpoint.Enable("tikvclient/noBuiltInTxnSafePointUpdater", "return"))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable("tikvclient/noBuiltInTxnSafePointUpdater"))
+	})
+	s := createGCWorkerSuite(t)
+	old := txnSafePointSyncWaitTime
+	txnSafePointSyncWaitTime = 0
+	t.Cleanup(func() { txnSafePointSyncWaitTime = old })
+
+	_, err := NewGCWorker(struct{ kv.Storage }{s.store}, s.pdClient)
+	require.Error(t, err, "a store that is neither TiKV nor lock-free")
+
+	w, err := NewGCWorker(lockFreeStore{s.store}, s.pdClient)
+	require.NoError(t, err)
+	require.Nil(t, w.tikvStore)
+	require.Nil(t, w.regionLockResolver)
+
+	require.NoError(t, s.gcWorker.saveValueToSysTable(gcAutoConcurrencyKey, booleanTrue))
+	concurrency, err := w.getGCConcurrency(gcContext())
+	require.NoError(t, err)
+	require.Equal(t, gcConcurrency{1, true}, concurrency, "no per-store work, so no store count")
+
+	safePoint := s.mustAllocTs(t)
+	ctl := s.pdClient.GetGCInternalController(uint32(s.store.GetCodec().GetKeyspaceID()))
+	res, err := ctl.AdvanceTxnSafePoint(gcContext(), safePoint)
+	require.NoError(t, err)
+	require.Equal(t, safePoint, res.NewTxnSafePoint)
+	// Resolving locks or deleting ranges would dereference the nil tikvStore.
+	require.NoError(t, w.runGCJob(gcContext(), safePoint, concurrency))
+	require.Equal(t, safePoint, s.mustGetSafePointFromPd(t))
+}

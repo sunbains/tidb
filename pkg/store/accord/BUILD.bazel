@@ -21,6 +21,7 @@ go_library(
         "//pkg/store/accord/wire",
         "//pkg/store/driver/error",
         "//pkg/store/driver/txn",
+        "//pkg/store/gcworker",
         "//pkg/store/hlcclock",
         "//pkg/store/mockstore/unistore/cophandler",
         "//pkg/store/mockstore/unistore/lockstore",
@@ -74,6 +75,7 @@ go_test(
         "//pkg/testkit/testsetup",
         "@com_github_stretchr_testify//require",
         "@com_github_tikv_client_go_v2//oracle",
+        "@com_github_tikv_pd_client//constants",
         "@org_uber_go_goleak//:goleak",
     ],
 )

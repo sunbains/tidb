@@ -935,6 +935,15 @@ type Iterator interface {
 	Close()
 }
 
+// LockFreeStorage is a store whose transactions leave no locks behind: each
+// commit is one atomic decision, so GC has no locks to resolve. It reclaims
+// its own history at the GC safe point TiDB publishes through PD, so TiDB's GC
+// worker only advances the safe points.
+type LockFreeStorage interface {
+	Storage
+	LockFree()
+}
+
 // KeyCommitTSReader is a store that reports when the latest version of a
 // key at or below readTS committed, without TiKV's MVCC debug API.
 type KeyCommitTSReader interface {
