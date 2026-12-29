@@ -29,14 +29,17 @@ import (
 
 // Driver opens a Store at a path
 //
-//	distkv://router:port?client=N
+//	distkv://router:port?client=N[&coord=md-server:port[,…]]
 //
-// The store depends on dist-kv alone: no PD. client=N is this process's
+// The store depends on dist-kv, and on md-server for coordination: no PD.
+// coord names md-server's members, whose md.coord.v1 service carries the
+// DDL owner election, schema-version sync and server registry that several
+// TiDBs need (md-server docs/tidb-coord-contract.md). Without it TiDB runs
+// as the only TiDB of its cluster. client=N is this process's
 // dist-kv client id, nonzero and never reused: (client, sequence) is a
 // transaction's identity and its retry key, so a reused id could collide
 // with an old outcome. dist-kv has no allocator yet, so the caller assigns
-// it. Without coordination services TiDB runs as the only TiDB of its
-// cluster.
+// it.
 type Driver struct{}
 
 var _ kv.Driver = Driver{}
@@ -45,6 +48,7 @@ var _ kv.Driver = Driver{}
 type target struct {
 	router string
 	client uint32
+	coord  []string
 }
 
 func parsePath(path string) (*target, error) {
@@ -63,7 +67,7 @@ func parsePath(path string) (*target, error) {
 	}
 	q := u.Query()
 	for name := range q {
-		if name != "client" {
+		if name != "client" && name != "coord" {
 			return nil, errors.Errorf("distkv store path has unknown parameter %q", name)
 		}
 	}
@@ -72,7 +76,13 @@ func parsePath(path string) (*target, error) {
 	if err != nil || client == 0 {
 		return nil, errors.Errorf("distkv store path needs client=N, a nonzero 32-bit id; got %q", raw)
 	}
-	return &target{router: u.Host, client: uint32(client)}, nil
+	t := &target{router: u.Host, client: uint32(client)}
+	for _, a := range strings.Split(q.Get("coord"), ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			t.coord = append(t.coord, a)
+		}
+	}
+	return t, nil
 }
 
 // Open dials the router and returns a Store over it.
@@ -86,5 +96,7 @@ func (Driver) Open(path string) (kv.Storage, error) {
 		return nil, errors.Trace(err)
 	}
 	uuid := fmt.Sprintf("distkv-%s-%d", t.router, t.client)
-	return NewStore(wire.NewClient(conn), t.client, uuid, conn.Close), nil
+	st := NewStore(wire.NewClient(conn), t.client, uuid, conn.Close)
+	st.coord = t.coord
+	return st, nil
 }

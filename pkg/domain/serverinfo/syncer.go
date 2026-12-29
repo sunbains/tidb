@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/pingcap/tidb/pkg/coord"
 	"maps"
 	"net"
 	"strconv"
@@ -52,7 +53,12 @@ type MinStartTSReporter interface {
 
 // Syncer is used to sync server information.
 type Syncer struct {
-	etcdCli         *clientv3.Client
+	etcdCli *clientv3.Client
+	// coord is md-server's coordination service, used in place of etcd
+	// when the store names md-server (docs/tidb-coord-contract.md): the
+	// server info is a key bound to coordSession.
+	coord           *coord.Client
+	coordSession    *coord.Session
 	reporter        MinStartTSReporter
 	info            atomic.Pointer[ServerInfo]
 	serverInfoPath  string
@@ -70,7 +76,18 @@ func serverInfoKeyPath(id string) string {
 type syncerOptions struct {
 	skipStatusEndpointClaim bool
 	disableRPC              bool
+	coord                   *coord.Client
 }
+
+// WithCoord registers the server on md-server's coordination service.
+func WithCoord(c *coord.Client) SyncerOption {
+	return func(options *syncerOptions) {
+		options.coord = c
+	}
+}
+
+// CoordSessionTTL is the server-info session's TTL on md-server.
+var CoordSessionTTL = 10 * time.Second
 
 // SyncerOption configures a Syncer during construction.
 type SyncerOption func(*syncerOptions)
@@ -133,6 +150,7 @@ func newSyncer(
 	claimEnabled := config.GetGlobalConfig().Status.ReportStatus && !args.skipStatusEndpointClaim
 	is := &Syncer{
 		etcdCli:        etcdCli,
+		coord:          args.coord,
 		reporter:       reporter,
 		serverInfoPath: serverInfoKeyPath(uuid),
 		endpointClaim:  newStatusEndpointClaim(etcdCli, info, claimEnabled),
@@ -143,6 +161,23 @@ func newSyncer(
 
 // NewSessionAndStoreServerInfo creates a new etcd session and stores server info to etcd.
 func (s *Syncer) NewSessionAndStoreServerInfo(ctx context.Context) error {
+	if s.coord != nil {
+		session, err := coord.NewSession(ctx, s.coord, CoordSessionTTL)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if old := s.coordSession; old != nil {
+			old.Orphan()
+		}
+		s.coordSession = session
+		if err := s.StoreServerInfo(ctx); err != nil {
+			closeCtx, cancel := context.WithTimeout(context.Background(), KeyOpDefaultTimeout)
+			defer cancel()
+			_ = session.Close(closeCtx)
+			return err
+		}
+		return nil
+	}
 	if s.etcdCli == nil {
 		return nil
 	}
@@ -190,6 +225,13 @@ func (s *Syncer) StoreServerInfo(ctx context.Context) error {
 	if diagnosticmode.Enabled() {
 		return nil
 	}
+	if s.coord != nil {
+		infoBuf, err := s.info.Load().Marshal()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		return s.putCoord(ctx, infoBuf)
+	}
 	if s.etcdCli == nil {
 		return nil
 	}
@@ -211,6 +253,20 @@ func (s *Syncer) GetLocalServerInfo() *ServerInfo {
 // GetServerInfoByID gets server information by ID.
 func (s *Syncer) GetServerInfoByID(ctx context.Context, id string) (*ServerInfo, error) {
 	localInfo := s.info.Load()
+	if s.coord != nil && id != localInfo.ID {
+		entries, _, err := s.coord.Get(ctx, []byte(serverInfoKeyPath(id)), false)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		if len(entries) == 0 {
+			return nil, errors.Errorf("[info-syncer] get %s failed", serverInfoKeyPath(id))
+		}
+		info := &ServerInfo{}
+		if err := info.Unmarshal(entries[0].Value); err != nil {
+			return nil, errors.Trace(err)
+		}
+		return info, nil
+	}
 	if s.etcdCli == nil || id == localInfo.ID {
 		return localInfo, nil
 	}
@@ -232,7 +288,7 @@ func (s *Syncer) UpdateServerLabel(ctx context.Context, labels map[string]string
 		return nil
 	}
 	// when etcdCli is nil, the server infos are generated from the latest config, no need to update.
-	if s.etcdCli == nil {
+	if s.etcdCli == nil && s.coord == nil {
 		return nil
 	}
 	dynamicInfo := s.cloneDynamicServerInfo()
@@ -252,8 +308,12 @@ func (s *Syncer) UpdateServerLabel(ctx context.Context, labels map[string]string
 	if err != nil {
 		return errors.Trace(err)
 	}
-	str := string(hack.String(infoBuf))
-	err = util.PutKVToEtcd(ctx, s.etcdCli, KeyOpDefaultRetryCnt, s.serverInfoPath, str, clientv3.WithLease(s.session.Lease()))
+	if s.coord != nil {
+		err = s.putCoord(ctx, infoBuf)
+	} else {
+		str := string(hack.String(infoBuf))
+		err = util.PutKVToEtcd(ctx, s.etcdCli, KeyOpDefaultRetryCnt, s.serverInfoPath, str, clientv3.WithLease(s.session.Lease()))
+	}
 	if err != nil {
 		return err
 	}
@@ -285,6 +345,20 @@ func (s *Syncer) GetAllServerInfo(ctx context.Context) (map[string]*ServerInfo, 
 		failpoint.Return(res, err)
 	})
 	allInfo := make(map[string]*ServerInfo)
+	if s.coord != nil {
+		entries, _, err := s.coord.Get(ctx, []byte(ServerInformationPath+"/"), true)
+		if err != nil {
+			return nil, errors.Trace(err)
+		}
+		for _, e := range entries {
+			info := &ServerInfo{}
+			if err := info.Unmarshal(e.Value); err != nil {
+				return nil, errors.Trace(err)
+			}
+			allInfo[info.ID] = info
+		}
+		return allInfo, nil
+	}
 	if s.etcdCli == nil {
 		info := s.info.Load()
 		allInfo[info.ID] = getServerInfo(info.ID, info.ServerIDGetter, "", info.DisableRPC)
@@ -299,6 +373,9 @@ func (s *Syncer) GetAllServerInfo(ctx context.Context) (map[string]*ServerInfo, 
 
 // Done returns a channel that closes when the info syncer is no longer being refreshed.
 func (s *Syncer) Done() <-chan struct{} {
+	if s.coord != nil && s.coordSession != nil {
+		return s.coordSession.Done()
+	}
 	if s.etcdCli == nil {
 		return make(chan struct{}, 1)
 	}
@@ -352,6 +429,11 @@ func (s *Syncer) cleanupStaleServerAndOwnerInfo(ctx context.Context) {
 
 // RemoveServerInfo remove self server static information from etcd.
 func (s *Syncer) RemoveServerInfo() {
+	if s.coord != nil {
+		// Ending the session removes the key in the same revision.
+		s.RevokeSession()
+		return
+	}
 	if s.etcdCli == nil {
 		return
 	}
@@ -377,6 +459,16 @@ func (s *Syncer) RemoveServerInfo() {
 // RevokeSession stops refreshing the current server-info session and revokes its lease.
 // The caller must stop ServerInfoSyncLoop first so it cannot recreate the session.
 func (s *Syncer) RevokeSession() {
+	if s.coord != nil {
+		if session := s.coordSession; session != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), KeyOpDefaultTimeout)
+			defer cancel()
+			if err := session.Close(ctx); err != nil {
+				logutil.BgLogger().Warn("revoke server info session failed", zap.Error(err))
+			}
+		}
+		return
+	}
 	if s.etcdCli == nil || s.session == nil {
 		return
 	}
@@ -646,4 +738,14 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 	})
 
 	return info
+}
+
+// putCoord stores the server info as a key bound to the session.
+func (s *Syncer) putCoord(ctx context.Context, infoBuf []byte) error {
+	session := s.coordSession
+	if session == nil {
+		return errors.New("[info-syncer] no coordination session")
+	}
+	_, _, err := s.coord.Put(ctx, []byte(s.serverInfoPath), infoBuf, coord.WithSession(session.ID()))
+	return errors.Trace(err)
 }

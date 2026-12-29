@@ -3,12 +3,14 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "serverstate",
     srcs = [
+        "coord_syncer.go",
         "mem_syncer.go",
         "syncer.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/ddl/serverstate",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/coord",
         "//pkg/ddl/logutil",
         "//pkg/ddl/util",
         "//pkg/metrics",

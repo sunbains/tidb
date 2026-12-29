@@ -24,6 +24,9 @@ func TestStorePath(t *testing.T) {
 	got, err := parsePath("distkv://10.0.0.1:7000?client=42")
 	require.NoError(t, err)
 	require.Equal(t, &target{router: "10.0.0.1:7000", client: 42}, got)
+	got, err = parsePath("distkv://r:1?client=3&coord=m1:2379,m2:2379")
+	require.NoError(t, err)
+	require.Equal(t, &target{router: "r:1", client: 3, coord: []string{"m1:2379", "m2:2379"}}, got)
 	_, err = parsePath("DistKV://r:1?client=1")
 	require.NoError(t, err, "TiDB lowercases the scheme to pick the driver")
 

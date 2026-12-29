@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "owner",
     srcs = [
+        "coord.go",
         "manager.go",
         "mock.go",
         "mock_owner_state.go",
@@ -10,6 +11,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/owner",
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/coord",
         "//pkg/kv",
         "//pkg/metrics",
         "//pkg/parser/terror",
@@ -32,6 +34,7 @@ go_test(
     name = "owner_test",
     timeout = "short",
     srcs = [
+        "coord_test.go",
         "fail_test.go",
         "main_test.go",
         "manager_test.go",
@@ -40,6 +43,7 @@ go_test(
     flaky = True,
     shard_count = 11,
     deps = [
+        "//pkg/coord",
         "//pkg/parser/terror",
         "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testsetup",

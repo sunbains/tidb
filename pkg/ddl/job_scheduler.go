@@ -716,6 +716,11 @@ func (s *jobScheduler) cleanMDLInfo(job *model.Job, ownerID string) {
 		return
 	}
 	// TODO we need clean it when version of JobStateRollbackDone is synced also.
+	if cleaner, ok := s.schemaVerSyncer.(schemaver.JobVersionCleaner); ok && job.State == model.JobStateSynced && s.etcdCli == nil {
+		if err := cleaner.DeleteJobVersions(s.schCtx, job.ID); err != nil {
+			logutil.DDLLogger().Warn("delete versions failed", zap.Int64("job ID", job.ID), zap.Error(err))
+		}
+	}
 	if job.State == model.JobStateSynced && s.etcdCli != nil {
 		path := fmt.Sprintf("%s/%d/", util.DDLAllSchemaVersionsByJob, job.ID)
 		err = util.DeleteKeysWithPrefixFromEtcd(path, s.etcdCli, etcd.KeyOpDefaultRetryCnt, etcd.KeyOpDefaultTimeout)

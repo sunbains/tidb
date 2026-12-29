@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/pingcap/tidb/pkg/coord"
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	"math"
 	"math/rand"
 	"slices"
@@ -850,6 +852,9 @@ func (do *Domain) Init(
 	// step 1: prepare the info/schema syncer which domain reload needed.
 	pdCli, pdHTTPCli := do.GetPDClient(), do.GetPDHTTPClient()
 	skipRegisterToDashboard := config.GetGlobalConfig().SkipRegisterToDashboard
+	if c := coord.ForStore(do.store); c != nil && do.etcdClient == nil {
+		do.serverInfoSyncerOptions = append(do.serverInfoSyncerOptions, serverinfo.WithCoord(c))
+	}
 	do.info, err = infosync.GlobalInfoSyncerInit(ctx, do.ddl.GetID(), do.ServerID,
 		do.etcdClient, do.unprefixedEtcdCli, pdCli, pdHTTPCli,
 		do.Store().GetCodec(), skipRegisterToDashboard, do.infoCache, do.serverInfoSyncerOptions...)
@@ -1553,6 +1558,9 @@ func (do *Domain) LoadPrivilegeLoop(sctx sessionctx.Context) error {
 	if do.etcdClient != nil {
 		watchCh = do.etcdClient.Watch(do.ctx, privilegeKey)
 		duration = 10 * time.Minute
+	} else if c := coord.ForStore(do.store); c != nil {
+		watchCh = coordWatch(do.ctx, c, privilegeKey)
+		duration = 10 * time.Minute
 	}
 
 	do.wg.Run(func() {
@@ -1627,6 +1635,8 @@ func (do *Domain) LoadSysVarCacheLoop(ctx sessionctx.Context) error {
 	duration := 30 * time.Second
 	if do.etcdClient != nil {
 		watchCh = do.etcdClient.Watch(context.Background(), ddlutil.SysVarCacheKey)
+	} else if c := coord.ForStore(do.store); c != nil {
+		watchCh = coordWatch(do.ctx, c, ddlutil.SysVarCacheKey)
 	}
 
 	do.wg.Run(func() {
@@ -2202,7 +2212,9 @@ func (do *Domain) StartLoadStatsSubWorkers(concurrency int) {
 func (do *Domain) NewOwnerManager(prompt, ownerKey string) owner.Manager {
 	id := do.ddl.OwnerManager().ID()
 	var statsOwner owner.Manager
-	if do.etcdClient == nil {
+	if m, ok := owner.NewManagerFor(do.ctx, do.store, prompt, id, ownerKey); ok && do.etcdClient == nil {
+		statsOwner = m
+	} else if do.etcdClient == nil {
 		statsOwner = owner.NewMockManager(do.ctx, id, do.store, ownerKey)
 	} else {
 		statsOwner = owner.NewOwnerManager(do.ctx, do.etcdClient, prompt, id, ownerKey)
@@ -2672,6 +2684,15 @@ func (do *Domain) notifyUpdatePrivilege(event PrivilegeEvent) error {
 		if err != nil {
 			logutil.BgLogger().Warn("notify update privilege failed", zap.Error(err))
 		}
+	} else if c := coord.ForStore(do.store); c != nil {
+		event.ServerID = do.serverID
+		data, err := json.Marshal(event)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if _, _, err := c.Put(do.ctx, []byte(privilegeKey), data); err != nil {
+			logutil.BgLogger().Warn("notify update privilege failed", zap.Error(err))
+		}
 	}
 
 	// If skip-grant-table is configured, do not flush privileges.
@@ -2691,6 +2712,12 @@ func (do *Domain) NotifyUpdateSysVarCache(updateLocal bool) {
 	if do.etcdClient != nil {
 		err := ddlutil.PutKVToEtcd(context.Background(), do.etcdClient, etcd.KeyOpDefaultRetryCnt, ddlutil.SysVarCacheKey, "")
 		if err != nil {
+			logutil.BgLogger().Warn("notify update sysvar cache failed", zap.Error(err))
+		}
+	} else if c := coord.ForStore(do.store); c != nil {
+		// A fresh value per notice, so every notice is a change.
+		notice := strconv.FormatInt(time.Now().UnixNano(), 10)
+		if _, _, err := c.Put(context.Background(), []byte(ddlutil.SysVarCacheKey), []byte(notice)); err != nil {
 			logutil.BgLogger().Warn("notify update sysvar cache failed", zap.Error(err))
 		}
 	}
@@ -3359,3 +3386,25 @@ func (do *Domain) notifyMVSMetadataChange() {
 }
 
 const mvsDDLNotifyKey = "/tidb/mvservice/ddl"
+
+// coordWatch follows key on md-server's coordination service and delivers
+// each change as an etcd watch response, for the loops that consume one.
+func coordWatch(ctx context.Context, c *coord.Client, key string) clientv3.WatchChan {
+	ch := make(chan clientv3.WatchResponse, 16)
+	go c.Follow(ctx, []byte(key), false, func([]coord.Entry, int64) {}, func(events []coord.Event, rev int64) {
+		resp := clientv3.WatchResponse{}
+		resp.Header.Revision = rev
+		for _, ev := range events {
+			e := &clientv3.Event{Kv: &mvccpb.KeyValue{Key: ev.Key, Value: ev.Value, ModRevision: ev.Revision}}
+			if ev.Delete {
+				e.Type = mvccpb.DELETE
+			}
+			resp.Events = append(resp.Events, e)
+		}
+		select {
+		case ch <- resp:
+		case <-ctx.Done():
+		}
+	})
+	return ch
+}

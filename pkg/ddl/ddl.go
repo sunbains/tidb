@@ -21,6 +21,7 @@ package ddl
 import (
 	"context"
 	"fmt"
+	"github.com/pingcap/tidb/pkg/coord"
 	"slices"
 	"strconv"
 	"strings"
@@ -755,7 +756,14 @@ func newDDL(ctx context.Context, options ...Option) (*ddl, *executor) {
 	var schemaVerSyncer schemaver.Syncer
 	var serverStateSyncer serverstate.Syncer
 	var deadLockCkr util.DeadTableLockChecker
-	if etcdCli := opt.EtcdCli; etcdCli == nil {
+	if c := coord.ForStore(opt.Store); opt.EtcdCli == nil && c != nil {
+		// md-server's coordination service (docs/tidb-coord-contract.md).
+		ownerMgr := getOwnerManager(opt.Store)
+		id = ownerMgr.ID()
+		manager = ownerMgr.OwnerManager()
+		schemaVerSyncer = schemaver.NewCoordSyncer(c, id)
+		serverStateSyncer = serverstate.NewCoordSyncer(c, util.ServerGlobalState)
+	} else if etcdCli := opt.EtcdCli; etcdCli == nil {
 		id = uuid.New().String()
 		// The etcdCli is nil if the store is localstore which is only used for testing.
 		// So we use mockOwnerManager and memSyncer.

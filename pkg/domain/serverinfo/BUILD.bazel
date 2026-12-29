@@ -12,6 +12,7 @@ go_library(
     deps = [
         "//pkg/config",
         "//pkg/config/diagnosticmode",
+        "//pkg/coord",
         "//pkg/ddl/util",
         "//pkg/kv",
         "//pkg/metrics",

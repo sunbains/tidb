@@ -184,6 +184,18 @@ TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
 
 ## Decided
 
+- 2026-12-29 (user): md-server provides TiDB's coordination natively
+  (md-server docs/tidb-coord-contract.md), on Accord through md-meta. The
+  path's `coord=md-server:port[,…]` enables it. With it, the DDL owner,
+  stats owner, schema-version sync, server registry, server state and the
+  privilege and sysvar notices run on md-server, and several TiDBs share
+  one cluster (`pkg/coord`).
+
+- 2026-12-29: on dist-kv 3c4adbf1 a read at a label returns no commit
+  position, so no transaction can form its `Unchanged` guards. The user
+  chose that a label read returns the position of every commit at or below
+  it (dist-kv #546). This design already assumes that, so it is unchanged.
+
 - 2026-12-29 (user): no PD anywhere. The store drops TiDB's PD client, PD
   HTTP client and etcd; md-server keeps its metadata in dist-kv and is "as
   compatible with PD as required for the new architecture, no more". This

@@ -92,6 +92,7 @@ go_library(
         "//pkg/config/deploymode",
         "//pkg/config/diagnosticmode",
         "//pkg/config/kerneltype",
+        "//pkg/coord",
         "//pkg/ddl/bdr",
         "//pkg/ddl/copr",
         "//pkg/ddl/ingest",

@@ -3,6 +3,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "schemaver",
     srcs = [
+        "coord_syncer.go",
         "mem_syncer.go",
         "syncer.go",
     ],
@@ -10,6 +11,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/config/kerneltype",
+        "//pkg/coord",
         "//pkg/ddl/logutil",
         "//pkg/ddl/util",
         "//pkg/domain/serverinfo",
@@ -31,6 +33,7 @@ go_test(
     name = "schemaver_test",
     timeout = "short",
     srcs = [
+        "coord_syncer_test.go",
         "syncer_nokit_test.go",
         "syncer_test.go",
     ],
@@ -38,7 +41,9 @@ go_test(
     flaky = True,
     shard_count = 8,
     deps = [
+        "//pkg/config",
         "//pkg/config/kerneltype",
+        "//pkg/coord",
         "//pkg/ddl/util",
         "//pkg/domain/serverinfo",
         "//pkg/keyspace",

@@ -16,6 +16,7 @@ package ddl
 
 import (
 	"context"
+	"github.com/pingcap/tidb/pkg/coord"
 
 	"github.com/google/uuid"
 	"github.com/pingcap/errors"
@@ -75,6 +76,12 @@ func (om *ownerManager) Start(ctx context.Context, store kv.Storage) error {
 	// BR might start domain multiple times, we need to avoid it. when BR have refactored
 	// this part, we can remove this.
 	if om.started {
+		return nil
+	}
+	if c := coord.ForStore(store); c != nil {
+		om.id = uuid.New().String()
+		om.ownerMgr = owner.NewCoordManager(ctx, c, Prompt, om.id, util.DDLOwnerKey)
+		om.started = true
 		return nil
 	}
 	if config.GetGlobalConfig().Store != config.StoreTypeTiKV {

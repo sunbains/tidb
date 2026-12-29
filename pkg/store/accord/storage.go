@@ -43,6 +43,7 @@ type Store struct {
 	codec   tikv.Codec
 	mu      sync.Mutex
 	options map[any]any
+	coord   []string // md-server's members, for coordination; nil without
 }
 
 var _ kv.Storage = (*Store)(nil)
@@ -155,6 +156,10 @@ func (st *Store) GetOption(k any) (any, bool) {
 	v, ok := st.options[k]
 	return v, ok
 }
+
+// CoordAddrs is md-server's members for TiDB's coordination
+// (coord.Backend), or nil.
+func (st *Store) CoordAddrs() []string { return st.coord }
 
 // GetClusterID is 0: the store belongs to no PD cluster.
 func (*Store) GetClusterID() uint64 { return 0 }

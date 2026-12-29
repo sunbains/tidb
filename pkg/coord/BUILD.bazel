@@ -1,0 +1,28 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "coord",
+    srcs = [
+        "client.go",
+        "fake.go",
+        "follow.go",
+        "session.go",
+    ],
+    importpath = "github.com/pingcap/tidb/pkg/coord",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//encoding/protowire",
+    ],
+)
+
+go_test(
+    name = "coord_test",
+    timeout = "short",
+    srcs = ["coord_test.go"],
+    embed = [":coord"],
+    deps = ["@com_github_stretchr_testify//require"],
+)
