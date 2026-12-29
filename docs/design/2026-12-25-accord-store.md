@@ -59,9 +59,9 @@ the timestamps unchanged.
 
 Each process needs a V3 client id that no other live process uses: dist-kv
 deduplicates retries on (client, sequence), so a shared id could return one
-process another's reply. md-server is to hand out fresh ids at start; until it
-does, the store path names the id (`client=N`) and the driver refuses to guess
-one. Each request's sequence
+process another's reply. dist-kv has no client-id allocator yet (it would be
+a guarded counter commit in md-meta or a native call); until it does, the
+store path names the id (`client=N`) and the driver refuses to guess one. Each request's sequence
 comes from the same HLC reading (time-like, as dist-kv recommends, which keeps transaction
 ids near `executeAt` and on the fast path). An uncertain commit retries with
 identical bytes, so it gets the original outcome or a definite refusal, never
@@ -82,8 +82,10 @@ a second execution.
    `Source` hook reads dist-kv snapshots. Old-format rows convert to rowcodec
    on the way in; dist-kv keeps the bytes TiDB wrote.
 4. Store registration (`driver.go`): `--store=distkv --path=router:port?client=N`.
-   One router; metadata services (GC states, keyspaces, resource groups,
-   global config) from md-server are not wired yet.
+   One router, and nothing else: the store has no PD client, no PD HTTP
+   client, no etcd and no cluster id (decision of 2026-12-29). TiDB's paths
+   that need PD (resource groups, placement, keyspaces, GC states) see no
+   PD client and run as on a store without one.
 
 ## Phases
 
@@ -152,38 +154,28 @@ TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
   keys to the commit's guards and returns their start-label values, and
   `IsPessimistic` is false. A pessimistic-mode statement therefore learns of a
   conflict at commit, not at the lock. `tidb_txn_mode` is not changed yet.
-- GC reclaims nothing yet. TiDB publishes its safe points to md-server
-  (below), but dist-kv's V3 retention floor ignores them today: it derives
-  the floor itself (closed timestamp, holds, command reclaim). dist-kv#538
-  caps the floor per tenant at the chosen GC safe point. md-dkv-bridge will
-  mirror md-server's per-keyspace safe point to dist-kv's manager with
-  `UpdateGCSafePointV2`, the null keyspace going to the default tenant. Until
-  then, a stale or AS OF read can be refused as too old (code 16, reported
-  as `ErrTxnAbortedByGC`) when dist-kv's own floor passes it.
+- GC publishes nothing. dist-kv derives its V3 retention floor itself
+  (closed timestamp, holds, command reclaim), so a stale or AS OF read can be
+  refused as too old (code 16, reported as `ErrTxnAbortedByGC`). dist-kv#538
+  caps each tenant's floor at a GC safe point set with the native
+  `/distkv.v3.Kv/SetGCSafePoint` (TSO-shaped, `oracle.GoTimeToTS`, equal to
+  `hlcclock.FromMicros` of the label). The store's GC loop will call it with
+  now − `gc_life_time`, held back by the oldest local transaction, once
+  #538 lands. It cannot be TiDB's GC worker, which publishes through PD.
 - Dropped tables: the store has no delete-range support, so DDL's emulator
   deletes a dropped table's keys at once. `RECOVER TABLE` and `FLASHBACK
   TABLE` cannot bring the rows back.
 - Coprocessor rows report commit timestamp 0 (`_tidb_commit_ts` reads NULL):
   V3 rows carry no version.
-- No etcd of its own: md-server is the PD, but it is an etcd client, not an
-  etcd server. Multi-TiDB DDL ownership and schema sync use `etcd=`, the
-  etcd behind md-server, until md-server serves them from md-meta.
+- One TiDB per cluster: without PD's etcd there is no DDL owner election or
+  schema-version sync between TiDB processes. md-meta's leases and watches
+  (dist-kv docs/MD_SERVER_META.md) can carry them; where they are served is
+  not decided.
 - `SupportDeleteRange` is false and GC is phase 4.
 ## Done
 
-- md-server is the store's PD (`pd=`): resource groups, keyspaces, GC
-  states, placement and members. Client ids come from its durable
-  `AllocID`, never reissued, as dist-kv requires (live on fry).
 - Range reads page (dist-kv#530) at one label and are fetched lazily.
 - Schema versions' commit timestamps come from V3 history reads.
-- GC worker: with md-server as PD, `StartGCWorker` runs TiDB's GC worker.
-  The store is a `kv.LockFreeStorage`: every commit is one Accord decision
-  and leaves no locks, so the worker skips lock resolution, delete ranges and
-  per-store concurrency. It only advances the txn and GC safe points through
-  PD master's GC-states API. Safe points are TSO-shaped
-  (`oracle.GoTimeToTS`, equal to `hlcclock.FromMicros` of the label), and
-  dist-kv converts them with `ToMicros`. Long transactions behave as on TiDB
-  master: past the txn safe point, a read fails with `ErrTxnAbortedByGC`.
 - Snapshot-too-old: V3 code 16 (dist-kv#535) is reported as
   `ErrTxnAbortedByGC` and never resent at the same label.
 
@@ -191,6 +183,12 @@ TiDB mechanics with their own tests (`membuffer_test.go`, `txn_test.go`).
   snapshot read of its first written key at the label.
 
 ## Decided
+
+- 2026-12-29 (user): no PD anywhere. The store drops TiDB's PD client, PD
+  HTTP client and etcd; md-server keeps its metadata in dist-kv and is "as
+  compatible with PD as required for the new architecture, no more". This
+  undoes `pd=` with md-server's `AllocID` client ids and TiDB's GC worker
+  over PD's GC-states API.
 
 - 2026-12-25: `since` is the reply's `snapshot` token, never a client-built
   encoding. The 40-byte layout is not a client contract: the HLC bits are split

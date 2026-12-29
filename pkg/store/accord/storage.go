@@ -24,13 +24,10 @@ import (
 	deadlockpb "github.com/pingcap/kvproto/pkg/deadlock"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/store/accord/wire"
-	"github.com/pingcap/tidb/pkg/store/gcworker"
 	"github.com/pingcap/tidb/pkg/store/hlcclock"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/txnkv/transaction"
-	pd "github.com/tikv/pd/client"
-	pdhttp "github.com/tikv/pd/client/http"
 )
 
 // Store is a kv.Storage over dist-kv's V3 Accord API. It holds no timestamp
@@ -44,9 +41,6 @@ type Store struct {
 	cache   kv.MemManager
 	closer  func() error
 	codec   tikv.Codec
-	meta    *pdServices        // md-server, the cluster's PD; nil without one
-	gc      *gcworker.GCWorker // advances the safe points; nil without md-server
-	etcd    []string
 	mu      sync.Mutex
 	options map[any]any
 }
@@ -113,9 +107,6 @@ func (st *Store) GetClient() kv.Client { return st.client }
 func (*Store) GetMPPClient() kv.MPPClient { return nil }
 
 func (st *Store) Close() error {
-	if st.gc != nil {
-		st.gc.Close()
-	}
 	if st.closer != nil {
 		return st.closer()
 	}
@@ -165,66 +156,11 @@ func (st *Store) GetOption(k any) (any, bool) {
 	return v, ok
 }
 
-// GetClusterID is md-server's cluster id, or 0 without md-server.
-func (st *Store) GetClusterID() uint64 {
-	if st.meta == nil {
-		return 0
-	}
-	return st.meta.client.GetClusterID(context.Background())
-}
+// GetClusterID is 0: the store belongs to no PD cluster.
+func (*Store) GetClusterID() uint64 { return 0 }
 
 func (*Store) GetKeyspace() string { return "" }
 
-// EtcdAddrs is the etcd behind md-server, when the path names one.
-func (st *Store) EtcdAddrs() ([]string, error) { return st.etcd, nil }
-
-// GetPDAddrs is md-server's members.
-func (st *Store) GetPDAddrs() ([]string, error) {
-	if st.meta == nil {
-		return nil, nil
-	}
-	return st.meta.client.GetServiceDiscovery().GetServiceURLs(), nil
-}
-
 func (*Store) TLSConfig() *tls.Config { return nil }
 
-// StartGCWorker starts nothing: dist-kv reclaims history by its own
-// retention horizon.
-var _ kv.LockFreeStorage = (*Store)(nil)
-
-// LockFree marks the store for TiDB's GC worker: an Accord commit is one
-// decision and leaves no locks, and dist-kv reclaims history at the GC safe
-// point the worker publishes to md-server.
-func (*Store) LockFree() {}
-
-// StartGCWorker runs TiDB's GC worker, which advances the txn and GC safe
-// points through md-server. Without md-server nothing can be published.
-func (st *Store) StartGCWorker() error {
-	if st.meta == nil {
-		return nil
-	}
-	w, err := gcworker.NewGCWorker(st, st.meta.client)
-	if err != nil {
-		return err
-	}
-	w.Start()
-	st.gc = w
-	return nil
-}
-
-// GetPDClient is md-server's PD client, or nil without md-server. Its TSO
-// methods are never the store's clock: TiDB timestamps come from GetOracle.
-func (st *Store) GetPDClient() pd.Client {
-	if st.meta == nil {
-		return nil
-	}
-	return st.meta.client
-}
-
-func (st *Store) GetPDHTTPClient() pdhttp.Client {
-	if st.meta == nil {
-		return nil
-	}
-	return st.meta.http
-}
 func (st *Store) String() string { return fmt.Sprintf("distkv(%s)", st.uuid) }

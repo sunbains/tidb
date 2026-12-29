@@ -101,18 +101,12 @@ func NewGCWorker(store kv.Storage, pdClient pd.Client) (*GCWorker, error) {
 	if err != nil {
 		hostName = "unknown"
 	}
-	// A lock-free store (kv.LockFreeStorage) runs without tikvStore: the
-	// worker then only advances the txn and GC safe points through PD.
 	tikvStore, ok := store.(tikv.Storage)
-	if _, lockFree := store.(kv.LockFreeStorage); !ok && !lockFree {
+	if !ok {
 		return nil, errors.New("GC should run against TiKV storage")
 	}
 	uuid := strconv.FormatUint(ver.Ver, 16)
 	resolverIdentifier := fmt.Sprintf("gc-worker-%s", uuid)
-	var regionLockResolver tikv.RegionLockResolver
-	if tikvStore != nil {
-		regionLockResolver = tikv.NewRegionLockResolver(resolverIdentifier, tikvStore)
-	}
 	keyspaceID := uint32(store.GetCodec().GetKeyspaceID())
 	gcPDClient := pdClient.WithCallerComponent(caller.GcWorker)
 	worker := &GCWorker{
@@ -126,7 +120,7 @@ func NewGCWorker(store kv.Storage, pdClient pd.Client) (*GCWorker, error) {
 		disableGC:            config.GetGlobalConfig().DisableGC,
 		gcIsRunning:          false,
 		lastFinish:           time.Now(),
-		regionLockResolver:   regionLockResolver,
+		regionLockResolver:   tikv.NewRegionLockResolver(resolverIdentifier, tikvStore),
 		done:                 make(chan error),
 	}
 	variable.RegisterStatistics(worker)
@@ -616,10 +610,6 @@ func (w *GCWorker) getGCConcurrency(ctx context.Context) (gcConcurrency, error) 
 		v, err := w.loadGCConcurrencyWithDefault()
 		return gcConcurrency{v, useAutoConcurrency}, err
 	}
-	if w.tikvStore == nil {
-		// A lock-free store sends no per-store GC work: one is enough.
-		return gcConcurrency{1, useAutoConcurrency}, nil
-	}
 
 	stores, err := w.getStoresForGC(ctx)
 	concurrency := len(stores)
@@ -803,10 +793,7 @@ func (w *GCWorker) runGCJob(ctx context.Context, safePoint uint64, concurrency g
 	// prevent those transactions from running.
 	// safePoint used as the txn safe point conceptually.
 	txnSafePoint := safePoint
-	var err error
-	if w.tikvStore != nil { // a lock-free store has no locks to resolve
-		err = w.resolveLocks(ctx, txnSafePoint, concurrency.v)
-	}
+	err := w.resolveLocks(ctx, txnSafePoint, concurrency.v)
 	if err != nil {
 		logutil.Logger(ctx).Warn("resolve locks returns an error", zap.String("category", "gc worker"),
 			zap.String("uuid", w.uuid),
@@ -827,11 +814,7 @@ func (w *GCWorker) runGCJob(ctx context.Context, safePoint uint64, concurrency g
 
 	// Delete ranges: delete those data that are continuous in range caused by dropping/truncating tables or indices.
 
-	// Without TiKV the store has no delete-range support, and DDL's emulator
-	// already deleted those keys transactionally and completed the records.
-	if w.tikvStore != nil {
-		err = w.deleteRanges(ctx, gcSafePoint, concurrency)
-	}
+	err = w.deleteRanges(ctx, gcSafePoint, concurrency)
 	if err != nil {
 		logutil.Logger(ctx).Error("delete range returns an error", zap.String("category", "gc worker"),
 			zap.String("uuid", w.uuid),
@@ -840,9 +823,7 @@ func (w *GCWorker) runGCJob(ctx context.Context, safePoint uint64, concurrency g
 		metrics.GCJobFailureCounter.WithLabelValues("delete_range").Inc()
 		return errors.Trace(err)
 	}
-	if w.tikvStore != nil {
-		err = w.redoDeleteRanges(ctx, gcSafePoint, concurrency)
-	}
+	err = w.redoDeleteRanges(ctx, gcSafePoint, concurrency)
 	if err != nil {
 		logutil.Logger(ctx).Error("redo-delete range returns an error", zap.String("category", "gc worker"),
 			zap.String("uuid", w.uuid),
