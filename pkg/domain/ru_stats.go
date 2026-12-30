@@ -70,6 +70,12 @@ func (do *Domain) requestUnitsWriterLoop() {
 		return
 	}
 	ruWriter := NewRUStatsWriter(do)
+	// Request units come from PD's resource manager. A store without PD
+	// (the distkv store) has none, so there is nothing to record.
+	if ruWriter.RMClient == nil {
+		logutil.BgLogger().Info("no resource manager client, request unit statistics are not recorded")
+		return
+	}
 	for {
 		start := time.Now()
 		count := 0

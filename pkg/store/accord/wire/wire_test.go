@@ -15,6 +15,8 @@
 package wire
 
 import (
+	"time"
+
 	"context"
 	"encoding/hex"
 	"testing"
@@ -288,4 +290,44 @@ func TestHoldMatchesDistKVReference(t *testing.T) {
 		_, err := h.Encode()
 		require.Error(t, err, name)
 	}
+}
+
+// silent never answers its first call, as a lost stream or a stalled
+// replica does, and answers the second.
+type silent struct {
+	calls  int
+	bodies [][]byte
+}
+
+func (s *silent) Invoke(ctx context.Context, _ string, args, reply any, _ ...grpc.CallOption) error {
+	s.calls++
+	s.bodies = append(s.bodies, args.(*frame).data)
+	if s.calls == 1 {
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	reply.(*frame).data = varintField(2, 1)
+	return nil
+}
+
+// An unanswered attempt ends at Attempt and is resent with identical bytes
+// (dist-kv's identity rule makes the resend answer the original outcome).
+func TestUnansweredAttemptIsResent(t *testing.T) {
+	s := &silent{}
+	c := NewClient(s)
+	c.Backoff, c.Attempt = 0, 50*time.Millisecond
+	r, err := c.Execute(context.Background(), &Request{Client: 1, Sequence: 3, Writes: []Write{{Key: []byte("k"), Value: []byte("v")}}})
+	require.NoError(t, err)
+	require.True(t, r.Matched)
+	require.Equal(t, 2, s.calls)
+	require.Equal(t, s.bodies[0], s.bodies[1])
+
+	// The caller's own deadline still ends the call.
+	s = &silent{}
+	c = NewClient(s)
+	c.Attempt = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err = c.Execute(ctx, &Request{Client: 1, Sequence: 4, Writes: []Write{{Key: []byte("k")}}})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

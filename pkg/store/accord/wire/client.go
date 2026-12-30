@@ -49,11 +49,20 @@ type Client struct {
 	conn Conn
 	// Backoff is the first retry delay; it doubles up to a second.
 	Backoff time.Duration
+	// Attempt bounds one attempt. A call that gets no answer in time is
+	// resent, identical, like a lost one: the store answers its original
+	// outcome. Zero leaves attempts bounded only by the caller's context.
+	Attempt time.Duration
 }
+
+// DefaultAttempt is a new client's Attempt. Commits and reads normally
+// answer in well under a second; a lost stream or a stalled replica must
+// not hold a caller forever.
+const DefaultAttempt = 30 * time.Second
 
 // NewClient returns a client on conn.
 func NewClient(conn Conn) *Client {
-	return &Client{conn: conn, Backoff: 5 * time.Millisecond}
+	return &Client{conn: conn, Backoff: 5 * time.Millisecond, Attempt: DefaultAttempt}
 }
 
 // Execute sends r until it gets a decided answer or ctx ends. Every retry
@@ -104,6 +113,11 @@ func (c *Client) send(ctx context.Context, method string, body []byte) (*Respons
 }
 
 func (c *Client) once(ctx context.Context, method string, body []byte) (*Response, error) {
+	if c.Attempt > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.Attempt)
+		defer cancel()
+	}
 	var reply frame
 	if err := c.conn.Invoke(ctx, method, &frame{data: body}, &reply, grpc.ForceCodec(raw{})); err != nil {
 		return nil, err
