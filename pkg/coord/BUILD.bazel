@@ -22,7 +22,10 @@ go_library(
 go_test(
     name = "coord_test",
     timeout = "short",
-    srcs = ["coord_test.go"],
+    srcs = [
+        "coord_test.go",
+        "live_test.go",
+    ],
     embed = [":coord"],
     deps = ["@com_github_stretchr_testify//require"],
 )
